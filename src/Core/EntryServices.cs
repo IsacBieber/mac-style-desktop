@@ -193,14 +193,24 @@ namespace MacDesk.Core {
   public static List<DeskItem> DiscoverSystemApps() {
    lock (gate) {
     if (cachedCandidates != null && (DateTime.UtcNow - candidatesTime).TotalSeconds < 45)
-     return new List<DeskItem>(cachedCandidates);
+     return CopyCandidates(cachedCandidates);
    }
    var result = ScanSystemApps(60);
    lock (gate) {
     cachedCandidates = result;
     candidatesTime = DateTime.UtcNow;
-    return new List<DeskItem>(result);
+    return CopyCandidates(result);
    }
+  }
+
+  // Consumers may edit a candidate or add it to a folder. Never publish the cached object
+  // itself or reuse its id across independent discoveries.
+  static List<DeskItem> CopyCandidates(List<DeskItem> items) {
+   return items.ConvertAll(item => {
+    var copy = item.CopyForEdit();
+    copy.id = DesktopStore.NewId();
+    return copy;
+   });
   }
 
   internal static List<DeskItem> ScanSystemApps(int limit) {

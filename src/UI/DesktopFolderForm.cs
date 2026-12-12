@@ -18,7 +18,6 @@ namespace MacDeskNative {
   public const int IconSize = Metrics.DesktopIcon;
   public const float IconRadius = Metrics.DesktopIconRadius;
   const int IconTop = 6;
-  const string ItemFormat = "MacDeskNative.Item";
   readonly AppController app;
   readonly List<FolderTile> tiles = new List<FolderTile>();
   readonly HashSet<ContextMenuStrip> menus = new HashSet<ContextMenuStrip>();
@@ -55,7 +54,7 @@ namespace MacDeskNative {
    public Rectangle Drawn = Rectangle.Empty;
    public Rectangle PaintArea;
    public bool PaintDirty;
-   public HashSet<string> MissingIcons;
+   public HashSet<IconKey> MissingIcons;
    public bool Placed;
    public Bitmap LabelSprite;
    public string LabelKey;
@@ -65,7 +64,6 @@ namespace MacDeskNative {
    }
    public bool Step(double dt) { return X.Step(dt) | Y.Step(dt) | Scale.Step(dt) | Hover.Step(dt) | Lift.Step(dt) | Alpha.Step(dt); }
   }
-  sealed class Payload { public string Source, Item, Url; public string[] Paths; public DragDropEffects Effect; }
 
   public DesktopFolderForm(AppController controller) {
    if (controller == null) throw new ArgumentNullException("controller");
@@ -292,9 +290,9 @@ namespace MacDeskNative {
    var data = app.Data.groups;
    Func<string, int> cellOf = id => data.FindIndex(v => v.id == id);
    bool ok = cellOf(carriedId) == targetCell && cellOf(secondId) == startCell && cellOf(thirdId) == startCell + 1;
-   var result = new Bench.Stat("desktop reorder #1->#3 " + (ok ? "OK" : "WRONG(" + cellOf(carriedId) + "," + cellOf(secondId) + "," + cellOf(thirdId) + ")") + " drag");
-   result.Add(0);
-   return ok ? stat : result;
+   if (!ok) throw new InvalidOperationException("Desktop reorder #1 -> #3 failed. Slots: " +
+    cellOf(carriedId) + "," + cellOf(secondId) + "," + cellOf(thirdId));
+   return stat;
   }
   void CountHoles(FolderTile t, MacDeskNative.Bench.Stat holes) {
    RectangleF r = HitRect(t);
@@ -404,8 +402,8 @@ namespace MacDeskNative {
     DrawMiniGrid(g, tile.Group, new Rectangle(Point.Empty, face.Size), spriteAttributes, spriteMatrix, item => {
      Bitmap icon = app.GetIcon(item, false);
      if (icon == null) {
-      if (tile.MissingIcons == null) tile.MissingIcons = new HashSet<string>();
-      tile.MissingIcons.Add(FolderLayer.IconKey(item));
+      if (tile.MissingIcons == null) tile.MissingIcons = new HashSet<IconKey>();
+      tile.MissingIcons.Add(new IconKey(item));
      }
      return icon;
     });
@@ -427,7 +425,7 @@ namespace MacDeskNative {
    }
   }
 
-  internal void RefreshIcons(HashSet<string> ready) {
+  internal void RefreshIcons(HashSet<IconKey> ready) {
    bool redraw = false;
    foreach (var tile in tiles) {
     if (tile.MissingIcons == null || !tile.MissingIcons.Overlaps(ready)) continue;
@@ -931,38 +929,6 @@ namespace MacDeskNative {
 
   // --- Drag & drop from Explorer / other folders ----------------------------------------
 
-  Payload ReadPayload(IDataObject data, DragDropEffects allowed) {
-   if (data == null || allowed == DragDropEffects.None) return null;
-   if (data.GetDataPresent(ItemFormat)) {
-    if ((allowed & DragDropEffects.Move) == 0) return null;
-    string value = data.GetData(ItemFormat) as string;
-    if (value == null) return null;
-    var parts = value.Split('\n');
-    if (parts.Length != 2) return null;
-    foreach (var group in app.Data.groups)
-     if (group.id == parts[0])
-      foreach (var item in group.items)
-       if (item.id == parts[1])
-        return new Payload { Source = parts[0], Item = parts[1], Effect = DragDropEffects.Move };
-    return null;
-   }
-   if (data.GetDataPresent(DataFormats.FileDrop)) {
-    if ((allowed & DragDropEffects.Link) == 0) return null;
-    var paths = data.GetData(DataFormats.FileDrop) as string[];
-    if (paths == null || paths.Length == 0) return null;
-    foreach (var path in paths) if (String.IsNullOrWhiteSpace(path)) return null;
-    return new Payload { Paths = (string[])paths.Clone(), Effect = DragDropEffects.Link };
-   }
-   if (data.GetDataPresent(DataFormats.UnicodeText)) {
-    var effect = (allowed & DragDropEffects.Link) != 0 ? DragDropEffects.Link : (allowed & DragDropEffects.Copy) != 0 ? DragDropEffects.Copy : DragDropEffects.None;
-    if (effect == DragDropEffects.None) return null;
-    string text = data.GetData(DataFormats.UnicodeText) as string;
-    Uri uri;
-    if (text != null && Uri.TryCreate(text.Trim(), UriKind.Absolute, out uri) && (uri.Scheme == "http" || uri.Scheme == "https"))
-     return new Payload { Url = uri.AbsoluteUri, Effect = effect };
-   }
-   return null;
-  }
 
   protected override void OnDragEnter(DragEventArgs e) { base.OnDragEnter(e); OnDragOver(e); }
   protected override void OnDragOver(DragEventArgs e) {
@@ -970,7 +936,7 @@ namespace MacDeskNative {
    e.Effect = DragDropEffects.None;
    try {
     var tile = Hit(PointToClient(new Point(e.X, e.Y)));
-    var payload = tile == null || tile.Plus ? null : ReadPayload(e.Data, e.AllowedEffect);
+    var payload = tile == null || tile.Plus ? null : DropPayload.Read(app.Service, e.Data, e.AllowedEffect);
     dropTarget = payload == null ? null : tile;
     if (payload != null) e.Effect = payload.Effect;
    } catch (Exception) { dropTarget = null; }
@@ -980,13 +946,12 @@ namespace MacDeskNative {
   protected override void OnDragDrop(DragEventArgs e) {
    base.OnDragDrop(e);
    e.Effect = DragDropEffects.None;
-   var target = dropTarget;
    dropTarget = null;
    try {
     var tile = Hit(PointToClient(new Point(e.X, e.Y)));
-    var payload = tile == null || tile.Plus ? null : ReadPayload(e.Data, e.AllowedEffect);
+    var payload = tile == null || tile.Plus ? null : DropPayload.Read(app.Service, e.Data, e.AllowedEffect);
     if (payload == null) return;
-    bool saved = payload.Item != null ? app.TryMoveItem(payload.Source, payload.Item, tile.Id, -1) : payload.Paths != null ? app.TryAddPaths(tile.Id, payload.Paths, -1) : app.TryAddUrl(tile.Id, payload.Url, -1);
+    bool saved = payload.Commit(app, tile.Id, -1);
     if (saved) { e.Effect = payload.Effect; tile.Scale.Velocity -= 2.0; } // little "gulp" as it lands
    } catch (Exception ex) { Defer(delegate { app.ReportError(ex); }); } finally { WakeAnim(); }
   }

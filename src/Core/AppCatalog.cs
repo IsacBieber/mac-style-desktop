@@ -11,6 +11,8 @@ namespace MacDesk.Core {
   readonly string path;
   readonly Stopwatch age = new Stopwatch();
   bool refreshing;
+  string lastQuery;
+  readonly List<int> matches = new List<int>();
 
   internal IReadOnlyList<DeskItem> Items { get; private set; }
   internal bool Loading { get { return refreshing && Items == null; } }
@@ -51,14 +53,39 @@ namespace MacDesk.Core {
    return items;
   }
 
-  internal void LoadForBenchmark() { Publish(Scan()); age.Restart(); }
+  internal void LoadForBenchmark(List<DeskItem> fixture = null) { Publish(fixture ?? Scan()); age.Restart(); }
 
   static void Post(Action<Action> dispatch, Action action) {
    try { dispatch(action); }
    catch (InvalidOperationException) { }
   }
 
-  void Publish(List<DeskItem> items) { Items = items.AsReadOnly(); }
+  void Publish(List<DeskItem> items) {
+   Items = items.AsReadOnly();
+   lastQuery = null;
+   matches.Clear();
+  }
+
+  // UI thread only. Result indices belong to this snapshot, valid until the next query.
+  // Extending a query can only narrow the previous results, including path matches.
+  internal IReadOnlyList<int> Search(string query) {
+   if (query == lastQuery || Items == null) return matches;
+   bool narrow = !String.IsNullOrEmpty(lastQuery) && query.StartsWith(lastQuery, StringComparison.Ordinal);
+   int count = narrow ? matches.Count : Items.Count;
+   int kept = 0;
+   for (int i = 0; i < count; i++) {
+    int index = narrow ? matches[i] : i;
+    var item = Items[index];
+    if (query.Length != 0 && item.title.IndexOf(query, StringComparison.OrdinalIgnoreCase) < 0 &&
+        item.target.IndexOf(query, StringComparison.OrdinalIgnoreCase) < 0) continue;
+    if (kept < matches.Count) matches[kept] = index;
+    else matches.Add(index);
+    kept++;
+   }
+   matches.RemoveRange(kept, matches.Count - kept);
+   lastQuery = query;
+   return matches;
+  }
 
   bool SameEntries(List<DeskItem> next) {
    if (Items == null || Items.Count != next.Count) return false;
@@ -67,12 +94,21 @@ namespace MacDesk.Core {
    return true;
   }
 
-  List<DeskItem> ReadCache() {
+  internal List<DeskItem> ReadCache() {
    try {
     var cached = new JavaScriptSerializer().Deserialize<List<DeskItem>>(File.ReadAllText(path));
     if (cached == null) return null;
-    cached.RemoveAll(item => item == null || item.type != "app" || !EntryServices.IsAbsolutePath(item.target));
-    foreach (var item in cached) item.id = item.target;
+    var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    cached.RemoveAll(item => item == null || item.type != "app" || String.IsNullOrWhiteSpace(item.title) ||
+     !EntryServices.IsAbsolutePath(item.target) ||
+     !(item.target.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) || item.target.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase)) ||
+     !seen.Add(item.target));
+    // A scan only contributes title + launch path. Ignore stale, non-catalog fields so
+    // a matching fresh scan always agrees with the cached candidates it leaves on screen.
+    foreach (var item in cached) {
+     item.id = item.target;
+     item.description = item.icon = item.arguments = "";
+    }
     return cached;
    } catch (Exception ex) { Debug.WriteLine(ex); return null; }
   }

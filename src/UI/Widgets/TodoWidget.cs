@@ -30,13 +30,16 @@ namespace MacDeskNative {
 
   readonly AppController app;
   readonly TextSprites sprites = new TextSprites();
+  readonly Reminders.CheckPainter checks = new Reminders.CheckPainter();
   readonly Dictionary<string, Item> items = new Dictionary<string, Item>();
   readonly List<Item> rows = new List<Item>();
   readonly Spring plusPress = new Spring(1, 0.2, 0.6);
   int overflow, openCount;
+  string openText, overflowText;
   string todayKey = "";
   Point mouse = new Point(-999, -999);
-  bool pressingPlus;
+  HitKind pressed;
+  string pressedId;
 
   public TodoWidget(AppController app) { this.app = app; }
 
@@ -81,6 +84,8 @@ namespace MacDeskNative {
    items.Clear();
    for (int i = 0; i < keep.Count && i < MaxRows; i++) rows.Add(keep[i]);
    overflow = Math.Max(0, openCount + lingeringCount - rows.Count);
+   openText = openCount > 0 ? openCount.ToString() : null;
+   overflowText = overflow > 0 ? "还有 " + overflow + " 项" : null;
    for (int i = 0; i < rows.Count; i++) {
     var it = rows[i];
     items.Add(it.Todo.id, it);
@@ -129,9 +134,10 @@ namespace MacDeskNative {
    if (!Bounds.Contains(p)) return HitKind.None;
    if (Rectangle.Inflate(PlusRect, 6, 6).Contains(p)) return HitKind.Plus;
    if (HeaderRect.Contains(p)) return HitKind.Header;
-   foreach (var it in rows) {
+   for (int i = rows.Count - 1; i >= 0; i--) {
+    var it = rows[i];
     float top = ListTop + it.Y.F;
-    if (p.Y >= top && p.Y < top + RowH && it.Fade.Target > 0) {
+    if (p.Y >= top && p.Y < top + RowH && it.Fade.Target > 0 && it.Fade.F > 0.01f) {
      todo = it.Todo;
      rowRect = new RectangleF(Bounds.X, top, Bounds.Width, RowH);
      return p.X < Bounds.X + TextX - 4 ? HitKind.Check : HitKind.Row;
@@ -159,44 +165,37 @@ namespace MacDeskNative {
    HitKind was = HitTest(before, out a, out ra), now = HitTest(p, out b, out rb);
    return was != now || a != b;
   }
-  public void MouseLeave() { mouse = new Point(-999, -999); pressingPlus = false; plusPress.Target = 1; }
+  void ReleasePress() { pressed = HitKind.None; pressedId = null; plusPress.Target = 1; }
+
+  public void MouseLeave() { mouse = new Point(-999, -999); ReleasePress(); }
   public void MouseDown(Point p) {
-   DeskTodo t; RectangleF r;
-   pressingPlus = HitTest(p, out t, out r) == HitKind.Plus;
-   plusPress.Target = pressingPlus ? 0.86 : 1;
+   DeskTodo todo; RectangleF r;
+   pressed = HitTest(p, out todo, out r);
+   pressedId = todo == null ? null : todo.id;
+   plusPress.Target = pressed == HitKind.Plus ? 0.86 : 1;
   }
 
-  /// A click released at p (pressed at the same target). Returns true if it did something.
-  public bool Click(Point p, Func<Rectangle, Rectangle> toScreen) {
-   pressingPlus = false;
-   plusPress.Target = 1;
+  // Resolve the target at release. Only opening a popup needs to wait until
+  // WinForms releases mouse capture; the list can move before that callback.
+  public Action MouseUp(Point p, Func<Rectangle, Rectangle> toScreen) {
    DeskTodo todo; RectangleF rowRect;
    HitKind hit = HitTest(p, out todo, out rowRect);
-   Rectangle cardScreen = toScreen(Bounds);
-   switch (hit) {
-    case HitKind.Check: {
-     Item it;
-     if (todo == null || !items.TryGetValue(todo.id, out it)) return false;
-     bool next = !app.IsTodoDone(todo);
-     it.Lingering = next;
-     it.Left = LingerSeconds;
-     it.Fade.Target = 1;
-     app.ToggleTodoSoon(todo.id, next);
-     it.Check.Target = next ? 1 : 0;
-     return true;
-    }
-    case HitKind.Plus:
-     app.ShowAgenda(cardScreen, toScreen(PlusRect), true);
-     return true;
-    case HitKind.Row:
-     app.ShowAgenda(cardScreen, toScreen(Rectangle.Round(rowRect)), false);
-     return true;
-    case HitKind.Header:
-    case HitKind.Footer:
-     app.ShowAgenda(cardScreen, toScreen(HeaderRect), false);
-     return true;
+   bool accepted = hit != HitKind.None && hit == pressed && pressedId == (todo == null ? null : todo.id);
+   ReleasePress();
+   if (!accepted) return null;
+   if (hit == HitKind.Check) {
+    Item it = items[todo.id];
+    bool next = !app.IsTodoDone(todo);
+    it.Lingering = next;
+    it.Left = LingerSeconds;
+    it.Fade.Target = 1;
+    app.ToggleTodoSoon(todo.id, next);
+    it.Check.Target = next ? 1 : 0;
+    return null;
    }
-   return false;
+   Rectangle card = toScreen(Bounds);
+   Rectangle anchor = toScreen(hit == HitKind.Plus ? PlusRect : hit == HitKind.Row ? Rectangle.Round(rowRect) : HeaderRect);
+   return delegate { app.ShowAgenda(card, anchor, hit == HitKind.Plus); };
   }
 
   // ---- Drawing (the glass card itself is drawn by the host) ------------------------------
@@ -205,7 +204,7 @@ namespace MacDeskNative {
    Rectangle b = Bounds;
    float headerCy = b.Y + HeaderH / 2f + 2;
    int titleW = sprites.Draw(g, "提醒事项", Ui.Cjk, FontStyle.Bold, 16.5f, Theme.BlueOnGlass, 0f, b.X + PadX + 4, headerCy, 160);
-   if (openCount > 0) sprites.Draw(g, openCount.ToString(), Ui.TextSemibold, FontStyle.Regular, 15f, Theme.SecondaryLabel, 0.2f, b.X + PadX + 4 + titleW + 8, headerCy, 60);
+   if (openCount > 0) sprites.Draw(g, openText, Ui.TextSemibold, FontStyle.Regular, 15f, Theme.SecondaryLabel, 0.2f, b.X + PadX + 4 + titleW + 8, headerCy, 60);
 
    DeskTodo hoverTodo; RectangleF hoverRect;
    HitKind hover = HitTest(mouse, out hoverTodo, out hoverRect);
@@ -230,11 +229,10 @@ namespace MacDeskNative {
     if (hover == HitKind.Row && hoverTodo == it.Todo)
      using (var path = Ui.Squircle(new RectangleF(b.X + 10, top + 1, b.Width - 20, RowH - 2), Theme.RowRadius))
      using (var fill = new SolidBrush(Ui.WithAlpha(Theme.ControlFill, 0.6 * alpha))) g.FillPath(fill, path);
-    Reminders.DrawCheck(g, new PointF(b.X + PadX + 9, cy), CheckD, it.Check.F, hover == HitKind.Check && hoverTodo == it.Todo ? Theme.SecondaryLabel : Theme.TertiaryLabel, alpha);
+    checks.Draw(g, new PointF(b.X + PadX + 9, cy), CheckD, it.Check.F, hover == HitKind.Check && hoverTodo == it.Todo ? Theme.SecondaryLabel : Theme.TertiaryLabel, alpha);
     int trailingW = 0;
     if (it.Trailing != null) {
-     var tb = sprites.Get(it.Trailing, Ui.Cjk, FontStyle.Regular, 12.5f, Theme.Red, 0.15f, 110);
-     if (tb != null) { trailingW = tb.Width + 8; Ui.Blit(g, tb, b.Right - PadX - tb.Width + 2, (int)Math.Round(cy - tb.Height / 2f)); }
+     trailingW = sprites.DrawTrailing(g, it.Trailing, 12.5f, Theme.Red, b.Right - PadX, cy, 110, alpha);
     }
     bool done = app.IsTodoDone(it.Todo);
     sprites.Draw(g, it.Todo.title, Ui.Cjk, FontStyle.Regular, 14.5f, done ? Theme.SecondaryLabel : Theme.Label, 0.15f, b.X + TextX, cy, Math.Max(20, textMax - trailingW), alpha);
@@ -247,10 +245,10 @@ namespace MacDeskNative {
      TextStyle.Draw(g, "全部完成", Ui.Cjk, FontStyle.Regular, 14f, Theme.TertiaryLabel, new RectangleF(b.X, ListTop + 40, b.Width, 40), f, 0.15f);
    } else if (overflow > 0) {
     Rectangle fr = FooterRect;
-    sprites.Draw(g, "还有 " + overflow + " 项", Ui.Cjk, FontStyle.Regular, 12.5f, hover == HitKind.Footer ? Theme.Label : Theme.SecondaryLabel, 0.15f, b.X + TextX, fr.Y + fr.Height / 2f - 1, 160);
+    sprites.Draw(g, overflowText, Ui.Cjk, FontStyle.Regular, 12.5f, hover == HitKind.Footer ? Theme.Label : Theme.SecondaryLabel, 0.15f, b.X + TextX, fr.Y + fr.Height / 2f - 1, 160);
    }
   }
 
-  public void Dispose() { sprites.Dispose(); }
+  public void Dispose() { sprites.Dispose(); checks.Dispose(); }
  }
 }

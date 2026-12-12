@@ -37,9 +37,12 @@ namespace MacDeskNative {
     () => Panel == null || !Panel.Visible || (!Panel.IsOpening && !Panel.IsClosing),
     ready => {
      if (DesktopFolders != null && !DesktopFolders.IsDisposed) DesktopFolders.RefreshIcons(ready);
-     if (Panel != null && Panel.Visible) Panel.RefreshIcons();
+     if (Panel != null && Panel.Visible && icons.PanelNeeds(ready)) Panel.RefreshIcons();
     });
   }
+
+  internal void ResetPanelIcons() { if (icons != null) icons.ResetPanel(); }
+  internal void RequestPanelIcons() { if (icons != null) icons.StartBatch(); }
 
   internal Bitmap GetIcon(DeskItem item, bool priority) {
    return icons == null ? FolderLayer.CachedIcon(item) : icons.Get(item, priority);
@@ -118,6 +121,25 @@ namespace MacDeskNative {
     } finally { if (image != null && backdrop != image) image.Dispose(); }
    }, TaskScheduler.FromCurrentSynchronizationContext());
   }
+  // The full-screen backdrop would otherwise intercept OLE hit testing. A nested
+  // drag loop can close or replace the panel, so restore only this same session.
+  internal void WithDesktopDropTargets(FolderLayer layer, Action drag) {
+   var overlay = dim;
+   int session = panelSession;
+   if (Panel != layer || overlay == null || overlay.IsDisposed || !overlay.Visible) { drag(); return; }
+   try {
+    overlay.Hide();
+    drag();
+   } finally {
+    if (!closing && dim == overlay && !overlay.IsDisposed && Panel == layer && session == panelSession &&
+        !layer.IsDisposed && layer.Visible && !layer.IsClosing) {
+     overlay.Show();
+     BringToTop(overlay);
+     BringToTop(layer);
+    }
+   }
+  }
+
   void HideDim() {
    BackdropOverlay old = dim;
    dim = null;
@@ -194,8 +216,9 @@ namespace MacDeskNative {
   [System.Runtime.InteropServices.DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
   public AppController(string root) : this(root, true, true) { }
   public AppController(string root, bool show) : this(root, show, false) { }
-  internal AppController(string root, bool show, bool seedIfEmpty) {
+  internal AppController(string root, bool show, bool seedIfEmpty, bool queueReminderWrites = false) {
    testMode = !show;
+   synchronousReminders = testMode && !queueReminderWrites;
    try {
     Service = new DeskService(root);
     Service.Changed += delegate(object sender, EventArgs e) {
@@ -250,7 +273,7 @@ namespace MacDeskNative {
 
   /// Shows a short message at the top of the screen (errors; replaces the Win32 message box).
   public void ShowToast(string message) {
-   if (closing) return;
+   if (closing || testMode) return;
    if (toast == null || toast.IsDisposed) toast = new Toast(this);
    Point at = Panel != null && !Panel.IsDisposed && Panel.Visible ? Panel.ScreenRect.Location : Cursor.Position;
    toast.ShowMessage(message, Screen.FromPoint(at).WorkingArea);
@@ -290,6 +313,7 @@ namespace MacDeskNative {
    public TodoTick(bool done) { Done = done; }
   }
   readonly Dictionary<string, TodoTick> pendingDone = new Dictionary<string, TodoTick>();
+  readonly bool synchronousReminders;
   System.Windows.Forms.Timer doneFlush;
   Task reminderWrites;
 
@@ -298,22 +322,22 @@ namespace MacDeskNative {
    catch (InvalidOperationException) { } // Home already closed.
   }
 
-  internal void SaveReminder(Action<DeskService> write, Action<Exception> completed = null) {
-   if (testMode) {
-    write(Service);
+  internal void QueueReminderWork(Action<DeskService> work, Action<Exception> completed = null) {
+   if (synchronousReminders) {
+    work(Service);
     if (completed != null) completed(null);
     return;
    }
-   Action save = delegate {
+   Action run = delegate {
     Exception error = null;
-    try { write(Service); } catch (Exception ex) { error = ex; Debug.WriteLine(ex); }
+    try { work(Service); } catch (Exception ex) { error = ex; Debug.WriteLine(ex); }
     if (error != null || completed != null) PostReminderUi(delegate {
      if (completed != null) completed(error);
      if (error != null) Fail(error);
     });
    };
-   reminderWrites = reminderWrites == null ? Task.Factory.StartNew(save, CancellationToken.None, TaskCreationOptions.None, TaskScheduler.Default) :
-    reminderWrites.ContinueWith(delegate { save(); }, TaskScheduler.Default);
+   reminderWrites = reminderWrites == null ? Task.Factory.StartNew(run, CancellationToken.None, TaskCreationOptions.None, TaskScheduler.Default) :
+    reminderWrites.ContinueWith(delegate { run(); }, TaskScheduler.Default);
   }
 
   /// What a view should show for `todo` (a pending tick wins over the saved state).
@@ -323,16 +347,24 @@ namespace MacDeskNative {
   }
   internal bool HasPendingTicks { get { return pendingDone.Count > 0; } }
 
-  internal void ToggleTodoSoon(string todoId, bool done) {
-   pendingDone[todoId] = new TodoTick(done);
-   if (testMode) { FlushTodoTicks(); return; }
+  internal void ToggleTodoSoon(string todoId, bool done, DaySheet source = null) {
+   // An undo before the debounce expires can cancel the tick outright. While a
+   // writer is running the snapshot may predate an earlier tick, so keep the undo.
+   TodoTick previous;
+   bool undo = pendingDone.TryGetValue(todoId, out previous) && !previous.Queued && previous.Done != done;
+   DeskTodo saved = undo && (reminderWrites == null || reminderWrites.IsCompleted) ? Service.FindTodo(todoId) : null;
+   if (saved != null && saved.done == done) pendingDone.Remove(todoId);
+   else pendingDone[todoId] = new TodoTick(done);
+   if (synchronousReminders) { FlushTodoTicks(); return; }
    if (doneFlush == null) {
     doneFlush = new System.Windows.Forms.Timer { Interval = 520 };
     doneFlush.Tick += delegate { FlushTodoTicks(); };
    }
    doneFlush.Stop();
-   doneFlush.Start();
+   if (pendingDone.Count > 0) doneFlush.Start();
    if (Home != null && !Home.IsDisposed) Home.RefreshReminderPreview();
+   // A widget undo may have no subsequent save notification. Keep an open sheet in sync.
+   if (daySheet != null && daySheet != source && !daySheet.IsDisposed) daySheet.RefreshData();
   }
 
   internal void FlushTodoTicks() {
@@ -347,7 +379,7 @@ namespace MacDeskNative {
     states.Add(pair.Key, pair.Value.Done);
    }
    if (batch.Count == 0) return;
-   SaveReminder(service => service.SetTodosDone(states), delegate {
+   QueueReminderWork(service => service.SetTodosDone(states), delegate {
     foreach (var pair in batch) {
      TodoTick latest;
      if (pendingDone.TryGetValue(pair.Key, out latest) && latest == pair.Value) pendingDone.Remove(pair.Key);
@@ -672,10 +704,11 @@ namespace MacDeskNative {
    if (closing) return;
    closing = true;
    try {
+    // Closing the day sheet can enqueue one last edit. Drain the queue afterwards.
+    foreach (var popup in new List<GlassPopup>(popups)) popup.DismissNow();
     FlushTodoTicks();
     if (reminderWrites != null) reminderWrites.GetAwaiter().GetResult();
     if (doneFlush != null) doneFlush.Dispose();
-    foreach (var popup in new List<GlassPopup>(popups)) popup.DismissNow();
     if (daySheet != null) daySheet.Dispose();
     if (alert != null) alert.Dispose();
     if (toast != null) toast.Dispose();

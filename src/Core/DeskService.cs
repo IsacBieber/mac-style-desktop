@@ -38,7 +38,7 @@ namespace MacDesk.Core {
  /// Folders the tray can open.
  public enum DataFolder { Desktop, Backups }
 
- public sealed class DeskService {
+ public sealed partial class DeskService {
   readonly DesktopStore store;
 
   public DeskService(string root) {
@@ -129,7 +129,9 @@ namespace MacDesk.Core {
   /// Adds a fully-formed group (e.g. from the edit dialog). Its id must be unique.
   public void AddGroup(DeskGroup group) {
    if (group == null) throw new ArgumentNullException("group");
-   Edit(DeskChange.Groups, d => d.groups.Add(group));
+   if (group.items == null || group.items.Contains(null)) throw new InvalidDataException("条目列表无效。");
+   var copy = group.CopyForEdit();
+   Edit(DeskChange.Groups, d => d.groups.Add(copy));
   }
 
   /// Creates an empty folder titled baseTitle, or "baseTitle 2/3/..." if taken. Returns it.
@@ -139,12 +141,13 @@ namespace MacDesk.Core {
    while (Data.groups.Exists(v => String.Equals(v.title, title, StringComparison.OrdinalIgnoreCase))) title = baseTitle + " " + n++;
    var g = NewGroup(title);
    Edit(DeskChange.Groups, d => d.groups.Add(g));
-   return g;
+   return g.CopyForEdit();
   }
 
   public void RenameGroup(string groupId, string title) {
    string trimmed = (title ?? "").Trim();
    if (trimmed.Length == 0) throw new InvalidDataException("文件夹名称不能为空。");
+   if (GetGroup(groupId).title == trimmed) return;
    Edit(DeskChange.Groups, d => { FindGroup(d, groupId).title = trimmed; });
   }
 
@@ -164,15 +167,26 @@ namespace MacDesk.Core {
   /// Moves a folder in the list order; targetIndex is an insertion index in the current list
   /// (-1 = end).
   public void MoveGroup(string groupId, int targetIndex) {
-   Edit(DeskChange.Groups, d => {
-    int old = d.groups.FindIndex(v => v.id == groupId);
+   int old = -1, index = -1;
+   if (store.EditWhen(d => {
+    old = d.groups.FindIndex(v => v.id == groupId);
     if (old < 0) throw new InvalidDataException("分类已删除。");
-    int index = targetIndex < 0 ? d.groups.Count : Math.Min(d.groups.Count, Math.Max(0, targetIndex));
-    var g = d.groups[old];
-    if (old < index) index--;
-    d.groups.RemoveAt(old);
-    d.groups.Insert(Math.Min(index, d.groups.Count), g);
-   });
+    index = DestinationIndex(old, targetIndex, d.groups.Count);
+    return old != index;
+   }, d => Transfer(d.groups, old, d.groups, index))) OnChanged(DeskChange.Groups);
+  }
+
+  // Convert an insertion gap measured before removal to the final index. A source of
+  // -1 denotes a different list, where removing the item cannot shift any target gap.
+  static int DestinationIndex(int source, int gap, int count) {
+   int index = Clamp(gap, count);
+   return source >= 0 && source < index ? index - 1 : index;
+  }
+
+  static void Transfer<T>(List<T> source, int old, List<T> target, int index) {
+   T item = source[old];
+   source.RemoveAt(old);
+   target.Insert(index, item);
   }
 
   /// One-time migration to order-only layout: folders that were pinned at desktop positions
@@ -257,17 +271,16 @@ namespace MacDesk.Core {
   /// Moves an entry within or between folders. insertIndex is an insertion index in the
   /// target list as it is *before* the move (-1 = end).
   public void MoveItem(string sourceGroupId, string itemId, string targetGroupId, int insertIndex) {
-   Edit(DeskChange.Groups, d => {
+   int old = -1, index = -1;
+   if (store.EditWhen(d => {
     var source = FindGroup(d, sourceGroupId).items;
     var target = FindGroup(d, targetGroupId).items;
-    int old = source.FindIndex(v => v.id == itemId);
+    old = source.FindIndex(v => v.id == itemId);
     if (old < 0) throw new InvalidDataException("条目已删除。");
-    var item = source[old];
-    int index = Clamp(insertIndex, target.Count);
-    if (source == target && old < index) index--;
-    source.RemoveAt(old);
-    target.Insert(Math.Min(index, target.Count), item);
-   });
+    index = DestinationIndex(source == target ? old : -1, insertIndex, target.Count);
+    return source != target || old != index;
+   }, d => Transfer(FindGroup(d, sourceGroupId).items, old, FindGroup(d, targetGroupId).items, index)))
+    OnChanged(DeskChange.Groups);
   }
 
   /// App-picker toggle: adds a copy of `candidate` (new id) if no entry has the same target,
@@ -293,20 +306,24 @@ namespace MacDesk.Core {
   // ---- Calendar notes & preferences ----------------------------------------------------
 
   /// dateKey is "yyyy-MM-dd". Empty text removes the note. Line breaks become spaces.
-  public void SetNote(string dateKey, string text) {
+  public void SetNote(string dateKey, string text) { SetNote(dateKey, text, null); }
+  void SetNote(string dateKey, string text, string expected) {
    if (!DesktopStore.IsDateKey(dateKey)) throw new InvalidDataException("日期格式无效。");
    string trimmed = (text ?? "").Replace("\r", " ").Replace("\n", " ").Trim();
-   if ((GetNote(dateKey) ?? "") == trimmed) return;
-   Edit(DeskChange.Notes, d => {
-    if (d.notes == null) d.notes = new Dictionary<string, string>();
+   if (store.EditWhen(d => TextChanged(NoteIn(d, dateKey) ?? "", trimmed, expected), d => {
     if (trimmed.Length == 0) d.notes.Remove(dateKey); else d.notes[dateKey] = trimmed;
-   });
+   })) OnChanged(DeskChange.Notes);
   }
-  public string GetNote(string dateKey) {
-   string note = null;
-   if (Data.notes != null && dateKey != null) Data.notes.TryGetValue(dateKey, out note);
-   return note;
+  static bool TextChanged(string current, string next, string expected) {
+   if (current == next) return false;
+   if (expected != null && current != expected) throw new InvalidDataException("原内容已更改，请核对后再编辑。");
+   return true;
   }
+  static string NoteIn(DesktopData data, string dateKey) {
+   string note;
+   return dateKey != null && data.notes.TryGetValue(dateKey, out note) ? note : null;
+  }
+  public string GetNote(string dateKey) { return NoteIn(Data, dateKey); }
 
   public void SetHomePosition(int x, int y) { Edit(DeskChange.Prefs, d => { d.homeX = x; d.homeY = y; }); }
   public void ToggleShowLabels() { Edit(DeskChange.Prefs, d => { d.showLabels = !d.showLabels; }); }
@@ -317,7 +334,7 @@ namespace MacDesk.Core {
 
   /// Null when the reminder no longer exists.
   public DeskTodo FindTodo(string todoId) {
-   return Data.todos == null ? null : Data.todos.Find(v => v.id == todoId);
+   return Data.todos.Find(v => v.id == todoId);
   }
   static DeskTodo TodoIn(DesktopData d, string todoId) {
    var t = d.todos.Find(v => v.id == todoId);
@@ -338,22 +355,45 @@ namespace MacDesk.Core {
 
   /// Appends a reminder (dueDateKey "" or null = no date). Returns a copy of what was saved.
   public DeskTodo AddTodo(string title, string dueDateKey) {
-   var todo = new DeskTodo { id = DesktopStore.NewId(), title = TodoTitle(title), due = TodoDue(dueDateKey), created = Stamp() };
-   Edit(DeskChange.Todos, d => d.todos.Add(todo.CopyForEdit()));
-   return todo;
+   return AddTodo(DesktopStore.NewId(), title, dueDateKey);
+  }
+  DeskTodo AddTodo(string id, string title, string dueDateKey) {
+   var todo = new DeskTodo { id = id, title = TodoTitle(title), due = TodoDue(dueDateKey), created = Stamp() };
+   if (store.EditWhen(d => {
+    var existing = d.todos.Find(t => t.id == id);
+    if (existing == null) return true;
+    if (existing.title != todo.title || existing.due != todo.due)
+     throw new InvalidDataException("这条提醒已更改，请核对后再编辑。");
+    todo = existing;
+    return false;
+   }, d => d.todos.Add(todo.CopyForEdit()))) OnChanged(DeskChange.Todos);
+   return todo.CopyForEdit();
   }
 
-  public void RenameTodo(string todoId, string title) {
+  public void RenameTodo(string todoId, string title) { RenameTodo(todoId, title, null); }
+  void RenameTodo(string todoId, string title, string expected) {
    string trimmed = TodoTitle(title);
-   Edit(DeskChange.Todos, d => { TodoIn(d, todoId).title = trimmed; });
+   if (store.EditWhen(d => TextChanged(TodoIn(d, todoId).title, trimmed, expected),
+     d => TodoIn(d, todoId).title = trimmed)) OnChanged(DeskChange.Todos);
   }
 
   /// Marks a reminder done (stamping `completed`) or open again. No-op if already in that state.
   public void SetTodoDone(string todoId, bool done) {
-   var current = FindTodo(todoId);
-   if (current != null && current.done == done) return;
-   string stamp = done ? Stamp() : "";
-   Edit(DeskChange.Todos, d => { var t = TodoIn(d, todoId); t.done = done; t.completed = stamp; });
+   SetTodoDone(todoId, done, false);
+  }
+
+  void SetTodoDone(string todoId, bool done, bool skipMissing) {
+   // EditWhen holds the same snapshot through CopyForEdit, which preserves row order.
+   int index = -1;
+   if (store.EditWhen(d => {
+    index = d.todos.FindIndex(t => t.id == todoId);
+    if (index < 0 && !skipMissing) throw new InvalidDataException("待办已删除。");
+    return index >= 0 && d.todos[index].done != done;
+   }, d => {
+    var t = d.todos[index];
+    t.done = done;
+    t.completed = done ? Stamp() : "";
+   })) OnChanged(DeskChange.Todos);
   }
 
   /// Several done / open changes in one save (the UI batches quick successive ticks). Reminders
@@ -361,31 +401,47 @@ namespace MacDesk.Core {
   public void SetTodosDone(IDictionary<string, bool> states) {
    if (states == null) throw new ArgumentNullException("states");
    if (states.Count == 0) return;
-   var requested = new Dictionary<string, bool>(states, StringComparer.Ordinal);
-   if (!Data.todos.Exists(t => TodoStateChanges(t, requested))) return;
-   string stamp = Stamp();
-   Edit(DeskChange.Todos, d => {
-    foreach (var t in d.todos) {
+   if (states.Count == 1) {
+    foreach (var pair in states) {
+     SetTodoDone(pair.Key, pair.Value, true);
+     return;
+    }
+   }
+   SetTodoBatch(new Dictionary<string, bool>(states, StringComparer.Ordinal));
+  }
+
+  void SetTodoBatch(Dictionary<string, bool> requested) {
+   int first = 0;
+   if (store.EditWhen(d => {
+    for (first = 0; first < d.todos.Count; first++) {
+     var t = d.todos[first];
+     bool done;
+     if (requested.TryGetValue(t.id, out done) && t.done != done) return true;
+    }
+    return false;
+   }, d => {
+    string stamp = Stamp();
+    for (int i = first; i < d.todos.Count; i++) {
+     var t = d.todos[i];
      bool done;
      if (!requested.TryGetValue(t.id, out done) || t.done == done) continue;
      t.done = done;
      t.completed = done ? stamp : "";
     }
-   });
-  }
-
-  static bool TodoStateChanges(DeskTodo todo, IDictionary<string, bool> states) {
-   bool done;
-   return states.TryGetValue(todo.id, out done) && todo.done != done;
+   })) OnChanged(DeskChange.Todos);
   }
 
   /// Moves a reminder to another day ("" or null = no date).
   public void SetTodoDue(string todoId, string dueDateKey) {
    string due = TodoDue(dueDateKey);
-   Edit(DeskChange.Todos, d => { TodoIn(d, todoId).due = due; });
+   if (store.EditWhen(d => TodoIn(d, todoId).due != due, d => TodoIn(d, todoId).due = due))
+    OnChanged(DeskChange.Todos);
   }
 
-  public void DeleteTodo(string todoId) { Edit(DeskChange.Todos, d => d.todos.RemoveAll(v => v.id == todoId)); }
+  public void DeleteTodo(string todoId) {
+   if (store.EditWhen(d => d.todos.Exists(t => t.id == todoId), d => d.todos.RemoveAll(t => t.id == todoId)))
+    OnChanged(DeskChange.Todos);
+  }
 
   // ---- Side effects --------------------------------------------------------------------
 

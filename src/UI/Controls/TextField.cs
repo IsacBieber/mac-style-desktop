@@ -11,6 +11,7 @@ namespace MacDeskNative {
  // text) still arrives at HandleChar.
  internal sealed class TextField {
   string text = "";
+  char pendingHigh;
   int caret;
   bool allSelected;
   float scrollX;
@@ -27,6 +28,7 @@ namespace MacDeskNative {
   public PointF CaretPoint { get { return caretPoint; } }
 
   public void Reset(string value, bool selectAll) {
+   pendingHigh = '\0';
    text = Clean(value ?? "");
    caret = text.Length;
    allSelected = selectAll;
@@ -42,33 +44,47 @@ namespace MacDeskNative {
 
   /// Inserts at the caret (replacing the text if it is all selected).
   public void Insert(string s) {
+   pendingHigh = '\0';
    s = Clean(s ?? "");
+   int room = Math.Max(0, MaxLength - (allSelected ? 0 : text.Length));
+   int take = Math.Min(room, s.Length);
+   if (take > 0 && char.IsHighSurrogate(s[take - 1])) take--;
+   if (take == 0) return;
+   if (take < s.Length) s = s.Substring(0, take);
    if (allSelected) { text = ""; caret = 0; allSelected = false; }
-   int room = Math.Max(0, MaxLength - text.Length);
-   if (s.Length > room) s = s.Substring(0, room);
    text = text.Substring(0, caret) + s + text.Substring(caret);
    caret += s.Length;
    OnChanged();
   }
 
   public void HandleChar(char c) {
-   if (char.IsControl(c)) return;
-   Insert(c.ToString());
+   string input = ReadChar(c, ref pendingHigh);
+   if (input != null) Insert(input);
+  }
+
+  // WM_CHAR sends supplementary characters as two messages. Publish only complete pairs.
+  internal static string ReadChar(char c, ref char pending) {
+   char high = pending;
+   pending = '\0';
+   if (char.IsHighSurrogate(c)) { pending = c; return null; }
+   if (char.IsLowSurrogate(c)) return high == '\0' ? null : new string(new[] { high, c });
+   return char.IsControl(c) ? null : c.ToString();
   }
 
   // Moves by one user-visible character (a surrogate pair counts as one).
-  int Prev(int i) { return i <= 0 ? 0 : (i >= 2 && char.IsLowSurrogate(text[i - 1]) && char.IsHighSurrogate(text[i - 2]) ? i - 2 : i - 1); }
+  internal static int PreviousBoundary(string text, int i) { return i <= 0 ? 0 : (i >= 2 && char.IsSurrogatePair(text, i - 2) ? i - 2 : i - 1); }
   int Next(int i) { return i >= text.Length ? text.Length : (i + 1 < text.Length && char.IsHighSurrogate(text[i]) && char.IsLowSurrogate(text[i + 1]) ? i + 2 : i + 1); }
 
   /// Editing / caret keys. Returns true when consumed. Enter and Escape are left to the owner.
   public bool HandleKey(Keys keyData) {
+   pendingHigh = '\0';
    Keys code = keyData & Keys.KeyCode;
    bool ctrl = (keyData & Keys.Control) != 0;
    if (code == Keys.Enter || code == Keys.Escape) return false;
    if (code == Keys.Back) {
     if (AllSelected) { text = ""; caret = 0; }
     else if (ctrl) { text = text.Substring(caret); caret = 0; }
-    else if (caret > 0) { int p = Prev(caret); text = text.Remove(p, caret - p); caret = p; }
+    else if (caret > 0) { int p = PreviousBoundary(text, caret); text = text.Remove(p, caret - p); caret = p; }
     allSelected = false;
     OnChanged();
     return true;
@@ -82,7 +98,7 @@ namespace MacDeskNative {
    }
    if (code == Keys.Left || code == Keys.Right || code == Keys.Home || code == Keys.End) {
     if (AllSelected) caret = code == Keys.Left || code == Keys.Home ? 0 : text.Length;
-    else if (code == Keys.Left) caret = Prev(caret);
+    else if (code == Keys.Left) caret = PreviousBoundary(text, caret);
     else if (code == Keys.Right) caret = Next(caret);
     else caret = code == Keys.Home ? 0 : text.Length;
     allSelected = false;
@@ -97,7 +113,7 @@ namespace MacDeskNative {
     return true;
    }
    if (ctrl && (code == Keys.C || code == Keys.X)) {
-    try { if (text.Length > 0) Clipboard.SetText(text); } catch { }
+    try { if (text.Length > 0) Clipboard.SetText(text); } catch { return true; }
     if (code == Keys.X) { text = ""; caret = 0; allSelected = false; OnChanged(); }
     return true;
    }
@@ -122,12 +138,16 @@ namespace MacDeskNative {
 
   // Move to the nearest character boundary in a left-aligned field.
   public void PlaceCaret(Graphics g, Font font, float x) {
+   pendingHigh = '\0';
    x += scrollX;
    int left = 0, right = text.Length;
    while (right - left > 1) {
     int middle = left + (right - left) / 2;
     if (char.IsLowSurrogate(text[middle]) && char.IsHighSurrogate(text[middle - 1])) middle--;
-    if (middle == left) break;
+    if (middle == left) {
+     middle = Next(left);
+     if (middle == right) break;
+    }
     if (Width(g, text.Substring(0, middle), font) < x) left = middle;
     else right = middle;
    }
@@ -154,7 +174,7 @@ namespace MacDeskNative {
   /// centered: short text is centred (labels, titles); long text scrolls to keep the caret visible.
   public void Draw(Graphics g, RectangleF inner, Font font, bool centered, string placeholder, Color ink) {
    float full = Width(g, text, font);
-   float caretX = Width(g, text.Substring(0, caret), font);
+   float caretX = caret == text.Length ? full : Width(g, text.Substring(0, caret), font);
    float origin;
    if (full <= inner.Width) {
     scrollX = 0;

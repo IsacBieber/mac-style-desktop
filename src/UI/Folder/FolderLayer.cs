@@ -15,8 +15,7 @@ namespace MacDeskNative {
  // the path of the animation; one progress spring p (0 = the desktop folder icon, 1 = the open panel);
  // one geometry (FolderLayout / Geometry(p)). There is no separate morph window and no hand-off,
  // so the frame, icons, labels and title cannot get out of step.
- public class FolderLayer : Form {
-  private const string ItemFormat = "MacDeskNative.Item";
+ public partial class FolderLayer : Form {
   // Geometry comes from Metrics (one source for every folder size).
   public const int TitleBand = Metrics.TitleBand;
   public const float SheetRadius = Metrics.SheetRadius;
@@ -25,7 +24,7 @@ namespace MacDeskNative {
 
   private readonly AppController app;
   private string groupId;
-  private int groupAppCount;
+  private int groupAppCount, localAppCount;
   private readonly List<PanelEntry> filtered = new List<PanelEntry>();
   private readonly List<TileView> tiles = new List<TileView>();
   private readonly HashSet<ContextMenuStrip> activeMenus = new HashSet<ContextMenuStrip>();
@@ -44,7 +43,7 @@ namespace MacDeskNative {
 
   private DeskGroup group;
   private int gridColumns = 4, pendingMenuActions;
-  private bool layoutBusy, draggingItem;
+  private bool layoutBusy;
   private string selectedId;
   private bool backgroundDrop;
 
@@ -59,12 +58,17 @@ namespace MacDeskNative {
   private readonly Spring titleReveal = new Spring(1, 0.22, 1.0);
   private readonly Spring titleHover = new Spring(0, 0.18, 1.0);
   private readonly Spring dropGlow = new Spring(0, 0.2, 1.0);
-  private int dragSourceTileIndex = -1, dragHoverInsertIndex = -1;
   private double scrollbarHold;
 
   private bool pickerMode;
+  private int pickerStart = -1, pickerEnd;
+  private IReadOnlyList<DeskItem> pickerCatalog;
+  private PanelEntry[] pickerEntries;
   private bool searchActive;
   private string searchQuery = "";
+  private char pendingSearchHigh;
+  private bool clearPressed;
+  private readonly TextField searchDisplay = new TextField();
 
   // In-panel text editing (rename). The panel never takes focus, so keys are routed here
   // from the desktop layer and the field is drawn by us, like the search field.
@@ -146,6 +150,8 @@ namespace MacDeskNative {
   }
 
   internal void ResetTransientState() {
+   pendingSearchHigh = '\0';
+   clearPressed = false;
    CommitInlineRename(false);
    pickerMode = false;
    searchActive = false;
@@ -157,6 +163,7 @@ namespace MacDeskNative {
    mouseArmed = false;
    selectedId = null;
    backgroundDrop = false;
+   dropPointer = null;
    dropGlow.Snap(0);
    dragSourceTileIndex = -1;
    dragHoverInsertIndex = -1;
@@ -497,128 +504,6 @@ namespace MacDeskNative {
    }
   }
 
-  // ---- Self-test: the transition is structurally in step ---------------------------------
-  // Returns null when all invariants hold, otherwise a description of the first violation.
-  internal string CheckTransitionInvariants() {
-   // 1) icons never leave the glass; 2) everything moves monotonically with p.
-   TransitionFrame prev = null;
-   for (int k = 0; k <= 200; k++) {
-    TransitionFrame f = Geometry(k / 200.0);
-    foreach (var it in f.Items) {
-     RectangleF fr = RectangleF.Inflate(f.Frame, 0.51f, 0.51f);
-     RectangleF visible = RectangleF.Intersect(it.Icon, f.GridClip);
-     if (it.IconAlpha > 0.005f && visible.Width > 0 && visible.Height > 0 && !fr.Contains(visible)) return "visible icon outside the frame at p=" + (k / 200.0);
-    }
-    if (prev != null) {
-     for (int i = 0; i < f.Items.Count; i++) {
-      RectangleF a = prev.Items[i].Icon, b = f.Items[i].Icon, end = f.Items[i].FinalIcon;
-      if (f.Items[i].FinalIcon.IsEmpty) continue;
-      if (Math.Sign(Math.Round(b.X - a.X, 4)) * Math.Sign(Math.Round(end.X - a.X, 4)) < 0 || Math.Sign(Math.Round(b.Y - a.Y, 4)) * Math.Sign(Math.Round(end.Y - a.Y, 4)) < 0)
-       return "icon moved away from its target at p=" + (k / 200.0);
-     }
-    }
-    prev = f;
-   }
-   // 3) at p = 1 every icon is exactly where the open panel draws it (whole pixels).
-   TransitionFrame done = Geometry(1);
-   if (done.Frame != (RectangleF)SheetInWindow()) return "frame does not land on the sheet";
-   foreach (var it in done.Items) if (!it.FinalIcon.IsEmpty && it.Icon != (RectangleF)it.FinalIcon) return "icon does not land on its cell: " + it.Icon + " vs " + it.FinalIcon;
-   // 4) reversing half-way is continuous: the frame never jumps between frames at 240 Hz.
-   var spring = new Spring(0, 0.34, 1.0) { Target = 1 };
-   float maxStep = 0, lastX = Geometry(0).Frame.X;
-   for (int n = 0; n < 240; n++) {
-    if (n == 30) spring.Target = 0;
-    spring.Step(1 / 240.0);
-    float x = Geometry(spring.Value).Frame.X;
-    maxStep = Math.Max(maxStep, Math.Abs(x - lastX));
-    lastX = x;
-   }
-   float span = Math.Abs(SheetInWindow().X - (tileRect.IsEmpty ? SheetInWindow().X : tileRect.X));
-   if (maxStep > Math.Max(2f, span * 0.12f)) return "frame jumps " + maxStep + " px in one frame when reversed";
-   return null;
-  }
-
-  // Compare the last animated pixels to the real grid painters, including clipped rows.
-  internal string CheckTransitionHandoffs(int expectedAppCount, string nonAppQuery) {
-   if (filtered.Count != expectedAppCount || filtered.Exists(entry => entry.Item.type != "app"))
-    return "folder grid includes non-app entries or drops apps";
-   string problem = CompareTransitionHandoffs();
-   if (problem != null) return problem;
-   int scrollLimit = Math.Max(0, (int)(contentHeight - GridViewport().Height));
-   if (scrollLimit == 0) return null;
-   scroll.Snap(scrollLimit - 0.5);
-   CaptureTransitionGrid();
-   problem = CompareTransitionHandoffs();
-   if (problem != null) return "after scrolling: " + problem;
-   searchReveal.Snap(1);
-   scroll.Snap(0);
-   searchQuery = nonAppQuery;
-   RefreshData();
-   if (filtered.Count != 0) return "search shows non-app entries";
-   searchQuery = group.items.Find(item => item.type == "app").target;
-   RefreshData();
-   if (filtered.Count != 1 || filtered[0].Item.type != "app") return "search does not show the matching app";
-   LayoutContent(true);
-   CaptureTransitionGrid();
-   return CompareTransitionHandoffs();
-  }
-
-  private string CompareTransitionHandoffs() {
-   double nearEnd = 0.24 / TransitionSpan();
-   byte[] desktop = GridPixels(tileRect, g => DesktopFolderForm.DrawMiniGrid(g, group, tileRect, blitAttributes, blitMatrix));
-   if (!SamePixels(desktop, GridPixels(tileRect, g => DrawTransitionItems(g, Geometry(nearEnd))))) return "transition does not match the desktop preview";
-   byte[] panel = GridPixels(transitionGridClip, g => {
-    g.TranslateTransform(origin.X, origin.Y);
-    g.IntersectClip(GridClip());
-    DrawGrid(g, false);
-   });
-   if (!SamePixels(panel, GridPixels(transitionGridClip, g => DrawTransitionItems(g, Geometry(1 - nearEnd))))) return "transition does not match the panel grid";
-   return null;
-  }
-
-  private static byte[] GridPixels(Rectangle area, Action<Graphics> draw) {
-   var format = System.Drawing.Imaging.PixelFormat.Format32bppPArgb;
-   using (var bitmap = new Bitmap(area.Width, area.Height, format)) {
-    using (var g = Graphics.FromImage(bitmap)) {
-     Ui.PrepareQuality(g);
-     g.TranslateTransform(-area.X, -area.Y);
-     draw(g);
-    }
-    var data = bitmap.LockBits(new Rectangle(Point.Empty, area.Size), System.Drawing.Imaging.ImageLockMode.ReadOnly, format);
-    try {
-     var pixels = new byte[data.Stride * data.Height];
-     Marshal.Copy(data.Scan0, pixels, 0, pixels.Length);
-     return pixels;
-    } finally { bitmap.UnlockBits(data); }
-   }
-  }
-
-  private static bool SamePixels(byte[] a, byte[] b) {
-   for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) return false;
-   return true;
-  }
-
-  // Offscreen: open as if from a desktop folder at `tileScreen` (tests / bench).
-  internal void PrepareTransitionForTest(Rectangle workArea, Rectangle tileScreen) {
-   ResetTransientState();
-   Prepare(workArea);
-   tileRect = new Rectangle(tileScreen.X - work.X, tileScreen.Y - work.Y, tileScreen.Width, tileScreen.Height);
-   EnsureSheetCache(); // as Open() does
-   CaptureTransitionGrid();
-   progress.Snap(0);
-   progress.Target = 1;
-  }
-  internal double TransitionFrameMs(double p) {
-   progress.Snap(p);
-   long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-   Render();
-   double ms = (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-   string dir = Environment.GetEnvironmentVariable("MACDESK_BENCH_FRAMES");
-   if (dir != null && Math.Abs(p * 120 - Math.Round(p * 120)) < 1e-6 && (int)Math.Round(p * 120) % 12 == 0 && !System.IO.File.Exists(System.IO.Path.Combine(dir, "open_" + ((int)Math.Round(p * 120)).ToString("000") + ".png")))
-    surface.SaveSnapshot(System.IO.Path.Combine(dir, "open_" + ((int)Math.Round(p * 120)).ToString("000") + ".png"));
-   return ms;
-  }
-
   // --- Geometry -------------------------------------------------------------------------
 
   private int GridTop() {
@@ -646,9 +531,21 @@ namespace MacDeskNative {
    int top = pickerMode ? TitleBand + PadTop + PickerHeaderH + 12 : TitleBand + PadTop - (int)Math.Round((1 - searchReveal.Value) * 10);
    return new Rectangle(PadX + 4, top, PanelSize.Width - PadX * 2 - 8, SearchH);
   }
-  private Rectangle PickerDoneBounds() { return new Rectangle(PadX, TitleBand + PadTop - 4, 72, PickerHeaderH); }
-  private Rectangle PickerFolderBounds() { return new Rectangle(PanelSize.Width - PadX - 72, TitleBand + PadTop - 4, 72, PickerHeaderH); }
-  private Rectangle PickerFileBounds() { return new Rectangle(PanelSize.Width - PadX - 72 - 66, TitleBand + PadTop - 4, 64, PickerHeaderH); }
+  private Rectangle ClearSearchRect() {
+   if (searchQuery.Length == 0 || (!pickerMode && searchReveal.Value <= 0.02)) return Rectangle.Empty;
+   var r = SearchRect();
+   return new Rectangle(r.Right - 34, r.Y + 2, 32, r.Height - 4);
+  }
+  private bool CompactPickerHeader { get { return PanelSize.Width < 540; } }
+  private Rectangle PickerDoneBounds() { return new Rectangle(PadX, TitleBand + PadTop - 4, 56, PickerHeaderH); }
+  private Rectangle PickerFolderBounds() {
+   int width = CompactPickerHeader ? 64 : 96;
+   return new Rectangle(PanelSize.Width - PadX - width, TitleBand + PadTop - 4, width, PickerHeaderH);
+  }
+  private Rectangle PickerFileBounds() {
+   int width = CompactPickerHeader ? 52 : 80;
+   return new Rectangle(PickerFolderBounds().Left - width - 4, TitleBand + PadTop - 4, width, PickerHeaderH);
+  }
 
   private string TitleText() { return pickerMode ? "添加到「" + (group != null ? group.title : "") + "」" : (group != null ? group.title ?? "文件夹" : "文件夹"); }
 
@@ -660,13 +557,15 @@ namespace MacDeskNative {
   // --- Data -----------------------------------------------------------------------------
 
   public void RefreshData() {
+   if (liveDrag != null) EndLiveDrag(null); // the slot indices belong to the old snapshot
+   var data = app.Data;
    group = null;
-   foreach (DeskGroup candidate in app.Data.groups)
+   foreach (DeskGroup candidate in data.groups)
     if (candidate.id == groupId) { group = candidate; break; }
 
    filtered.Clear();
    groupTargets.Clear();
-   groupAppCount = 0;
+   groupAppCount = localAppCount = 0;
    if (group != null) foreach (DeskItem item in group.items) {
     if (item.target != null) groupTargets.Add(item.target);
     if (item.type == "app") groupAppCount++;
@@ -675,21 +574,30 @@ namespace MacDeskNative {
    if (group != null) {
     if (pickerMode) {
      var apps = app.Catalog.Items;
-     for (int i = 0; apps != null && i < apps.Count; i++) {
-      DeskItem item = apps[i];
-      if (query.Length == 0 || (item.title ?? "").IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0 ||
-          item.target.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0)
-       filtered.Add(new PanelEntry(item, i, group.id, group.title, false));
+     if (apps != pickerCatalog) {
+      pickerCatalog = apps;
+      pickerEntries = apps == null ? null : new PanelEntry[apps.Count];
+     }
+     var results = app.Catalog.Search(query);
+     for (int i = 0; i < results.Count; i++) {
+      int index = results[i];
+      PanelEntry entry = pickerEntries[index];
+      if (entry == null || entry.GroupId != group.id || entry.GroupTitle != group.title)
+       pickerEntries[index] = entry = new PanelEntry(apps[index], index, group.id, group.title, false);
+      filtered.Add(entry);
      }
     } else {
+     pickerCatalog = null;
+     pickerEntries = null;
      for (int i = 0; i < group.items.Count; i++) {
       DeskItem item = group.items[i];
        if (item.type != "app") continue;
       if (query.Length == 0 || Contains(item.title, query) || Contains(item.description, query) || Contains(item.target, query))
        filtered.Add(new PanelEntry(item, i, group.id, group.title, false));
      }
+     localAppCount = filtered.Count;
      if (query.Length > 0) {
-      foreach (DeskGroup other in app.Data.groups) {
+      foreach (DeskGroup other in data.groups) {
        if (other.id == groupId) continue;
        for (int i = 0; i < other.items.Count; i++) {
         DeskItem item = other.items[i];
@@ -704,21 +612,22 @@ namespace MacDeskNative {
     AccessibleName = group.title + " 文件夹快捷入口面板";
    }
 
-   bool selectionVisible = false;
-   foreach (PanelEntry entry in filtered) if (entry.Item.id == selectedId) selectionVisible = true;
+   bool selectionVisible = selectedId != null && filtered.Exists(entry => entry.Item.id == selectedId);
    if (!selectionVisible) selectedId = query.Length > 0 && filtered.Count > 0 ? filtered[0].Item.id : null;
 
-   SyncTileViews();
+   pickerStart = -1;
+   if (!pickerMode) SyncTileViews(0, filtered.Count);
    LayoutContent(false);
    WakeAnimation();
   }
 
-  private void SyncTileViews() {
+  private void SyncTileViews(int start, int end) {
    var old = new Dictionary<string, TileView>();
    foreach (var t in tiles) if (t.Key != null && !old.ContainsKey(t.Key)) old[t.Key] = t;
    tiles.Clear();
-   for (int i = 0; i < filtered.Count; i++) {
-    string key = (filtered[i].IsCrossGroup ? "x:" : "i:") + filtered[i].GroupId + "/" + filtered[i].Item.id;
+   for (int i = start; i < end; i++) {
+    string key = pickerMode ? "p:" + filtered[i].Item.id :
+     (filtered[i].IsCrossGroup ? "x:" : "i:") + filtered[i].GroupId + "/" + filtered[i].Item.id;
     TileView t;
     if (!old.TryGetValue(key, out t)) t = new TileView { Key = key };
     old.Remove(key);
@@ -740,36 +649,55 @@ namespace MacDeskNative {
    if (pressedTile != null && !tiles.Contains(pressedTile)) pressedTile = null;
   }
 
+  // Picker results have fixed row heights and cannot be reordered. Keep one extra row on
+  // either side for clipping and retain springs for results that stay in the window.
+  private void LayoutPicker(Rectangle view, bool snap, bool force) {
+   int first = Math.Max(0, (int)Math.Floor(scroll.Value / (CellH + GapY)) - 1) * gridColumns;
+   int end = Math.Min(filtered.Count, ((int)Math.Ceiling((scroll.Value + view.Height) / (CellH + GapY)) + 1) * gridColumns);
+   if (first != pickerStart || end != pickerEnd) {
+    pickerStart = first;
+    pickerEnd = end;
+    SyncTileViews(first, end);
+   } else if (!force) return;
+   int left = FolderLayout.GridLeft(view, gridColumns);
+   foreach (var tile in tiles) PositionTile(tile, tile.SlotIndex, left, view.Y, snap);
+  }
+
+  private void PositionTile(TileView tile, int slot, int left, int top, bool snap) {
+   int x = left + (slot % gridColumns) * (CellW + GapX);
+   int y = top + (slot / gridColumns) * (CellH + GapY);
+   tile.Target = new RectangleF(x, y, CellW, CellH);
+   tile.X.Target = x; tile.Y.Target = y;
+   if (snap || !tile.Initialized) { tile.X.Snap(x); tile.Y.Snap(y); tile.Initialized = true; }
+  }
+
   private void LayoutContent(bool snapImmediately) {
    if (layoutBusy) return;
    layoutBusy = true;
    try {
     Rectangle view = GridViewport();
     gridColumns = FolderLayout.Columns(view.Width);
-    float left = FolderLayout.GridLeft(view, gridColumns);
-    int movable = 0;
-    foreach (var t in tiles) if (!t.IsPlus) movable++;
+    int count = pickerMode ? filtered.Count : tiles.Count;
+    int rows = Math.Max(1, (count + gridColumns - 1) / gridColumns);
+    contentHeight = rows * (CellH + GapY) - GapY;
+    float maxScroll = Math.Max(0f, contentHeight - view.Height);
+    scroll.Target = Math.Max(0f, Math.Min(maxScroll, scroll.Target));
+    if (snapImmediately || (pickerMode && scroll.Value > maxScroll)) scroll.Snap(scroll.Target);
+    if (pickerMode) { LayoutPicker(view, snapImmediately, true); return; }
+    int left = FolderLayout.GridLeft(view, gridColumns);
+    int movable = localAppCount;
     for (int i = 0; i < tiles.Count; i++) {
      TileView t = tiles[i];
      int slot = i;
      // Live reorder: neighbours slide out of the way while an item is dragged.
-     if (!t.IsPlus && dragSourceTileIndex >= 0 && dragHoverInsertIndex >= 0 && dragSourceTileIndex < movable) {
+     if (i < movable && dragSourceTileIndex >= 0 && dragHoverInsertIndex >= 0 && dragSourceTileIndex < movable) {
       int insert = Math.Max(0, Math.Min(movable - 1, dragHoverInsertIndex));
       if (i == dragSourceTileIndex) slot = insert;
       else if (dragSourceTileIndex < insert && i > dragSourceTileIndex && i <= insert) slot = i - 1;
       else if (dragSourceTileIndex > insert && i >= insert && i < dragSourceTileIndex) slot = i + 1;
      }
-     float x = left + (slot % gridColumns) * (CellW + GapX);
-     float y = view.Y + (slot / gridColumns) * (CellH + GapY);
-     t.Target = new RectangleF(x, y, CellW, CellH);
-     t.X.Target = x; t.Y.Target = y;
-     if (snapImmediately || !t.Initialized) { t.X.Snap(x); t.Y.Snap(y); t.Initialized = true; }
+     PositionTile(t, slot, left, view.Y, snapImmediately);
     }
-    int rows = Math.Max(1, (tiles.Count + gridColumns - 1) / gridColumns);
-    contentHeight = rows * (CellH + GapY) - GapY;
-    float maxScroll = Math.Max(0f, contentHeight - view.Height);
-    scroll.Target = Math.Max(0f, Math.Min(maxScroll, scroll.Target));
-    if (snapImmediately) scroll.Snap(scroll.Target);
    } finally {
     layoutBusy = false;
    }
@@ -781,9 +709,8 @@ namespace MacDeskNative {
 
   private void WakeAnimation() {
    if (IsDisposed || Disposing || !IsHandleCreated) return;
-   if (!Visible) return;
    renderRequested = true;
-   pump.Start();
+   if (Visible) pump.Start(); // hidden tests advance the same pending frame explicitly
   }
 
   private bool Tick(double dt) {
@@ -795,8 +722,20 @@ namespace MacDeskNative {
    double searchBefore = searchReveal.Value;
    searchReveal.Target = (searchActive || pickerMode) && !pickerMode ? 1 : 0;
    active |= searchReveal.Step(dt);
-   if (Math.Abs(searchReveal.Value - searchBefore) > 0.0001) LayoutContent(false);
+   bool gridMoved = Math.Abs(searchReveal.Value - searchBefore) > 0.0001;
+   if (gridMoved) LayoutContent(false);
+   if (liveDrag != null) AutoScrollDrag(livePointer, dt);
+   else if (dropPointer.HasValue) AutoScrollDrag(dropPointer.Value, dt);
+   double scrollBefore = scroll.Value;
    active |= scroll.Step(dt);
+   if (gridMoved || scrollBefore != scroll.Value) {
+    if (liveDrag != null) PositionLiveDrag();
+    else if (dropPointer.HasValue && ReorderingLocalItem) PositionDropPreview(dropPointer.Value);
+   }
+   if (pickerMode) {
+    LayoutPicker(GridViewport(), false, false);
+    if (!mouseArmed) hoveredTile = HitTile(mouseClient);
+   }
    bool holdingScrollbar = scrollbarHold > 0;
    if (holdingScrollbar) scrollbarHold -= dt;
    scrollbar.Target = holdingScrollbar ? 1 : 0;
@@ -818,7 +757,6 @@ namespace MacDeskNative {
     t.Fade.Target = (draggingItem && liveDrag == null && i == dragSourceTileIndex) ? 0.35 : 1;
     if (t == liveDrag) { t.X.Snap(liveX); t.Y.Snap(liveY); } // the lifted icon follows the pointer exactly
     active |= t.Step(dt);
-    if (t == liveDrag) active = true;
    }
    // Draw the settling frame, then leave static pixels alone during the scrollbar's hold.
    if (requested || active || hadMotion) Render();
@@ -826,81 +764,6 @@ namespace MacDeskNative {
    return active || holdingScrollbar || renderRequested;
   }
   private bool keyboardSelection;
-
-  // Offscreen benchmark (MacDesk.exe --bench): wheel-scrolling the app picker, then a hover
-  // sweep across the folder, using the real Tick/Render path.
-  internal Bench.Stat[] Bench() {
-   IntPtr h = Handle;
-   const double dt = 1 / 240.0;
-   string shots = Environment.GetEnvironmentVariable("MACDESK_BENCH_FRAMES");
-   LayoutContent(true);
-   Render();
-   if (shots != null) surface.SaveSnapshot(System.IO.Path.Combine(shots, "panel.png"));
-   EnterPickerMode();
-   LayoutContent(true);
-   Render();
-   Rectangle view = GridViewport();
-   float max = Math.Max(0f, contentHeight - view.Height);
-   int frame = 0;
-   var scrollStat = MacDeskNative.Bench.Time("picker wheel scroll", 240, delegate {
-    if (frame++ % 12 == 0) scroll.Target = Math.Min(max, scroll.Target + 96);
-    Tick(dt);
-   });
-   ExitPickerMode();
-   var list = tiles.ToArray();
-   int k = 0;
-   var hoverStat = MacDeskNative.Bench.Time("panel hover sweep", list.Length * 16, delegate {
-    hoveredTile = list[(k++ / 16) % list.Length];
-    Tick(dt);
-   });
-   hoveredTile = null;
-   // Live reorder: pick up icon #1, carry it onto cell #3, hold, then onto cell #6, hold, drop.
-   // With MACDESK_BENCH_FRAMES=<dir> every 8th frame is saved as a PNG for visual review.
-   var stats = new List<Bench.Stat> { scrollStat, hoverStat };
-   string frameDir = Environment.GetEnvironmentVariable("MACDESK_BENCH_FRAMES");
-   for (int i = 0; i < 40; i++) Tick(dt);
-   TileView first = tiles.Find(t => t.Entry != null);
-   int movableCount = tiles.FindAll(t => !t.IsPlus).Count;
-   if (first != null && movableCount >= 6) {
-    string firstId = first.Entry.Item.id;
-    Point start = CellIconCenter(0);
-    BeginLiveDrag(first, start, start);
-    var path = new List<Point>();
-    Point a = CellIconCenter(2), b = CellIconCenter(5);
-    for (int i = 1; i <= 40; i++) path.Add(Lerp(start, a, i / 40f));
-    for (int i = 0; i < 50; i++) path.Add(a);
-    for (int i = 1; i <= 40; i++) path.Add(Lerp(a, b, i / 40f));
-    for (int i = 0; i < 50; i++) path.Add(b);
-    int n = 0;
-    stats.Add(MacDeskNative.Bench.Time("panel live reorder drag", path.Count, delegate {
-     UpdateLiveDrag(path[n]);
-     Tick(dt);
-     if (frameDir != null && n % 8 == 0) surface.SaveSnapshot(System.IO.Path.Combine(frameDir, "drag_" + n.ToString("000") + ".png"));
-     n++;
-    }));
-    EndLiveDrag(b);
-    for (int i = 0; i < 90; i++) { Tick(dt); if (frameDir != null && i % 15 == 0) surface.SaveSnapshot(System.IO.Path.Combine(frameDir, "drop_" + i.ToString("000") + ".png")); }
-    int now = filtered.FindIndex(entry => entry.Item.id == firstId);
-    var result = new Bench.Stat("panel reorder: #1 -> slot 6 " + (now == 5 ? "OK" : "WRONG(" + now + ")"));
-    result.Add(0);
-    stats.Add(result);
-   }
-   int key = 0;
-   stats.Add(MacDeskNative.Bench.Time("folder type-to-search", 64, delegate {
-    int index = key++ % 4;
-    if (index == 3) HandleKey(Keys.Escape);
-    else HandleChar("app"[index]);
-    Tick(dt);
-   }));
-   return stats.ToArray();
-  }
-
-  private Point CellIconCenter(int slot) {
-   Rectangle view = GridViewport();
-   float left = FolderLayout.GridLeft(view, gridColumns);
-   return new Point((int)(left + (slot % gridColumns) * (CellW + GapX) + CellW / 2f), (int)(view.Y + (slot / gridColumns) * (CellH + GapY) - (float)scroll.Value + 8 + IconPx / 2f));
-  }
-  private static Point Lerp(Point a, Point b, float t) { return new Point((int)Math.Round(a.X + (b.X - a.X) * t), (int)Math.Round(a.Y + (b.Y - a.Y) * t)); }
 
 
   // --- Rendering ------------------------------------------------------------------------
@@ -929,11 +792,13 @@ namespace MacDeskNative {
     glassPainted = material.Paint(target, stride, clip, shape, transition.Radius);
    }
    g.TranslateTransform(-canvas.X, -canvas.Y);
+   app.ResetPanelIcons();
    if (transition != null) DrawTransition(g, transition, glassPainted);
    else {
     g.TranslateTransform(origin.X, origin.Y);
     RenderCanvas(g, false);
    }
+   app.RequestPanelIcons();
    g.ResetTransform();
    g.ResetClip();
    surface.Present(Handle, new Point(work.X + canvas.X, work.Y + canvas.Y), 255, null);
@@ -954,14 +819,17 @@ namespace MacDeskNative {
    }
 
    DrawTitle(g);
-   if (pickerMode) DrawPickerHeader(g);
-   if (pickerMode || searchReveal.Value > 0.02) DrawSearchField(g);
+   if (pickerMode) DrawPickerToolbar(g);
+   else if (searchReveal.Value > 0.02) DrawSearchField(g);
 
    Region oldClip = g.Clip;
    Rectangle view = GridViewport();
    // Let hover-scaled icons and labels breathe a little past the viewport edge.
    g.SetClip(GridClip());
-   try { DrawGrid(g, false); } finally { g.Clip = oldClip; oldClip.Dispose(); }
+   try {
+    if (tiles.Count == 0 && (pickerMode || searchQuery.Length > 0)) DrawEmptyResults(g, view);
+    else DrawGrid(g, false);
+   } finally { g.Clip = oldClip; oldClip.Dispose(); }
 
    if (contentHeight > view.Height && scrollbar.Value > 0.02) {
     float ratio = (float)view.Height / contentHeight;
@@ -981,28 +849,13 @@ namespace MacDeskNative {
   private FolderGlass sheetCacheMaterial;
   private string titleCacheText;
   // Shared by every folder panel (and the picker): an icon or label is rendered once per process.
-  private static readonly BitmapCache iconCache = new BitmapCache(384);
-  private static readonly BitmapCache labelCache = new BitmapCache(384);
+  private static readonly BitmapCache<IconKey> iconCache = new BitmapCache<IconKey>(384);
+  private static readonly BitmapCache<LabelKey> labelCache = new BitmapCache<LabelKey>(384);
   private static readonly ConditionalWeakTable<Bitmap, LabelInk> labelInk = new ConditionalWeakTable<Bitmap, LabelInk>();
   private static readonly ConditionalWeakTable<Bitmap, LabelInk>.CreateValueCallback measureLabelInk = MeasureLabelInk;
   private readonly System.Drawing.Imaging.ImageAttributes blitAttributes = new System.Drawing.Imaging.ImageAttributes();
   private readonly System.Drawing.Imaging.ColorMatrix blitMatrix = new System.Drawing.Imaging.ColorMatrix();
   private readonly HashSet<string> groupTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-  // Renders every icon/label this folder (and optionally the app picker) will need, so the
-  // first scroll or open never pays for icon extraction or text layout mid-animation.
-  internal void WarmCaches(bool includePicker) {
-   if (group != null) foreach (DeskItem item in group.items) {
-    if (item.type != "app") continue;
-    CachedIcon(item);
-    CachedLabel(item.title, null, 1f);
-   }
-   CachedLabel("添加", null, 0.85f);
-   if (includePicker) {
-    app.Catalog.LoadForBenchmark();
-    foreach (DeskItem item in app.Catalog.Items) { CachedIcon(item); CachedLabel(item.title, null, 1f); }
-   }
-  }
 
   private void DrawSheetBackground(Graphics g) {
    EnsureSheetCache();
@@ -1042,7 +895,7 @@ namespace MacDeskNative {
   // Shared with the desktop folder's 3x3 preview, so the mini icons on the desktop and the ones
   // that fly out of it are the same pixels' source.
   internal static Bitmap CachedIcon(DeskItem item) {
-   string key = IconKey(item);
+   var key = new IconKey(item);
    Bitmap bmp;
    if (TryGetIcon(key, out bmp)) return bmp;
    bmp = LoadIcon(item);
@@ -1050,9 +903,8 @@ namespace MacDeskNative {
    return bmp;
   }
 
-  internal static string IconKey(DeskItem item) { return item.type + "|" + item.target + "|" + item.icon; }
-  internal static bool TryGetIcon(string key, out Bitmap bmp) { return iconCache.TryGet(key, out bmp); }
-  internal static void StoreIcon(string key, Bitmap bmp) { iconCache.Add(key, bmp); }
+  internal static bool TryGetIcon(IconKey key, out Bitmap bmp) { return iconCache.TryGet(key, out bmp); }
+  internal static void StoreIcon(IconKey key, Bitmap bmp) { iconCache.Add(key, bmp); }
 
   internal static Bitmap LoadIcon(DeskItem item) {
    Bitmap bmp = null;
@@ -1073,8 +925,18 @@ namespace MacDeskNative {
 
   internal void RefreshIcons() { WakeAnimation(); }
 
+  struct LabelKey : IEquatable<LabelKey> {
+   internal string Text, Sub;
+   internal float Alpha;
+   public bool Equals(LabelKey other) { return Text == other.Text && Sub == other.Sub && Alpha == other.Alpha; }
+   public override bool Equals(object obj) { return obj is LabelKey && Equals((LabelKey)obj); }
+   public override int GetHashCode() {
+    return unchecked((Text.GetHashCode() * 397 ^ Sub.GetHashCode()) * 397 ^ Alpha.GetHashCode());
+   }
+  }
+
   private Bitmap CachedLabel(string text, string sub, float bakedAlpha) {
-   string key = (bakedAlpha < 1 ? "+" : "-") + (text ?? "") + "\u0001" + (sub ?? "");
+   var key = new LabelKey { Text = text ?? "", Sub = sub ?? "", Alpha = bakedAlpha };
    Bitmap bmp = labelCache.Get(key);
    if (bmp != null) return bmp;
    bmp = new Bitmap(CellW + 12, 36, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
@@ -1116,40 +978,6 @@ namespace MacDeskNative {
    return new LabelInk { Bounds = right > left ? Rectangle.FromLTRB(left, top, right, bottom) : Rectangle.Empty };
   }
 
-  private sealed class BitmapCache {
-   private readonly int capacity;
-   private readonly Dictionary<string, LinkedListNode<KeyValuePair<string, Bitmap>>> entries;
-   private readonly LinkedList<KeyValuePair<string, Bitmap>> recent = new LinkedList<KeyValuePair<string, Bitmap>>();
-
-   internal BitmapCache(int capacity) {
-    this.capacity = capacity;
-    entries = new Dictionary<string, LinkedListNode<KeyValuePair<string, Bitmap>>>(capacity, StringComparer.Ordinal);
-   }
-
-   internal Bitmap Get(string key) {
-    Bitmap value;
-    TryGet(key, out value);
-    return value;
-   }
-
-   internal bool TryGet(string key, out Bitmap value) {
-    LinkedListNode<KeyValuePair<string, Bitmap>> entry;
-    if (!entries.TryGetValue(key, out entry)) { value = null; return false; }
-    if (entry != recent.First) { recent.Remove(entry); recent.AddFirst(entry); }
-    value = entry.Value.Value;
-    return true;
-   }
-
-   internal void Add(string key, Bitmap bitmap) {
-    if (entries.Count == capacity) {
-     var oldest = recent.Last.Value;
-     entries.Remove(oldest.Key);
-     recent.RemoveLast();
-     if (oldest.Value != null) oldest.Value.Dispose();
-    }
-    entries.Add(key, recent.AddFirst(new KeyValuePair<string, Bitmap>(key, bitmap)));
-   }
-  }
 
   private void Blit(Graphics g, Bitmap bmp, float x, float y, float alpha) {
    Ui.Blit(g, bmp, (int)Math.Round(x), (int)Math.Round(y), alpha, blitAttributes, blitMatrix);
@@ -1187,12 +1015,44 @@ namespace MacDeskNative {
    return titleCache;
   }
 
+  private Bitmap pickerToolbar, selectedBadge, emptyBadge;
+  private string toolbarQuery;
+  private int toolbarHover;
+  private bool toolbarLoading;
+
+  // Scrolling never changes the controls above the viewport. Only repaint the toolbar
+  // when its dimensions, text, collection status or hovered button changes.
+  private void DrawPickerToolbar(Graphics g) {
+   int hover = PickerDoneBounds().Contains(mouseClient) ? 1 : PickerFileBounds().Contains(mouseClient) ? 2 :
+    PickerFolderBounds().Contains(mouseClient) ? 3 : ClearSearchRect().Contains(mouseClient) ? 4 : 0;
+   if (pickerToolbar == null || pickerToolbar.Width != PanelSize.Width) {
+    if (pickerToolbar != null) pickerToolbar.Dispose();
+    pickerToolbar = new Bitmap(PanelSize.Width, GridTop() - TitleBand, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+    toolbarQuery = null;
+   }
+   if (toolbarQuery != searchQuery || toolbarLoading != app.Catalog.Loading || toolbarHover != hover) {
+    using (var cg = Graphics.FromImage(pickerToolbar)) {
+     cg.Clear(Color.Transparent);
+     Ui.PrepareQuality(cg);
+     cg.TranslateTransform(0, -TitleBand);
+     DrawPickerHeader(cg);
+     DrawSearchField(cg);
+    }
+    toolbarQuery = searchQuery;
+    toolbarLoading = app.Catalog.Loading;
+    toolbarHover = hover;
+   }
+   Ui.Blit(g, pickerToolbar, 0, TitleBand);
+  }
+
   private void DrawPickerHeader(Graphics g) {
    Rectangle done = PickerDoneBounds(), file = PickerFileBounds(), folder = PickerFolderBounds();
    DrawTextButton(g, done, "完成", buttonBoldFont, Ui.Blue, done.Contains(mouseClient));
-   DrawTextButton(g, file, "链接文件", buttonBoldFont, Ui.Blue, file.Contains(mouseClient));
-   DrawTextButton(g, folder, "链接文件夹", buttonBoldFont, Ui.Blue, folder.Contains(mouseClient));
-   var mid = new RectangleF(done.Right, done.Y, file.Left - done.Right, done.Height);
+   DrawTextButton(g, file, CompactPickerHeader ? "文件" : "链接文件", buttonBoldFont, Ui.Blue, file.Contains(mouseClient));
+   DrawTextButton(g, folder, CompactPickerHeader ? "文件夹" : "链接文件夹", buttonBoldFont, Ui.Blue, folder.Contains(mouseClient));
+   int side = Math.Max(done.Right, PanelSize.Width - file.Left);
+   if (PanelSize.Width - 2 * side < 76) return;
+   var mid = new RectangleF(side, done.Y, PanelSize.Width - side * 2, done.Height);
    using (var f = Ui.Centered(true)) using (var b = new SolidBrush(Ui.Label)) g.DrawString("选择应用", pickerTitleFont, b, mid, f);
   }
 
@@ -1204,10 +1064,32 @@ namespace MacDeskNative {
    using (var f = Ui.Centered(false)) Ui.SoftText(g, text, font, Color.FromArgb(255, Math.Min(255, color.R + 60), Math.Min(255, color.G + 50), 255), r, f, 1f);
   }
 
+  private void DrawEmptyResults(Graphics g, Rectangle view) {
+   bool target = pickerMode && DeskService.LooksLikeTarget(searchQuery.Trim().Trim('"'));
+   bool loading = pickerMode && app.Catalog.Loading && !target;
+   string title = target ? "按 Enter 添加此入口" : loading ? "正在收集应用…" :
+    searchQuery.Length > 0 ? "未找到匹配的应用" : "没有可添加的应用";
+   string hint = target ? "文件、文件夹和网址可从托盘的「其他快捷入口」打开" :
+    searchQuery.Length > 0 ? "换个关键词，或按 Esc 清空搜索" : "也可以拖入文件，或粘贴路径和网址";
+   float center = view.Top + view.Height / 2f;
+   bool showHint = !loading && view.Height >= 60;
+   using (var f = Ui.Centered(true))
+   using (var primary = new SolidBrush(Theme.Label))
+   using (var secondary = new SolidBrush(Theme.SecondaryLabel)) {
+    g.DrawString(title, buttonBoldFont, primary, new RectangleF(view.X, center - (showHint ? 26 : 13), view.Width, 26), f);
+    if (showHint) g.DrawString(hint, labelFont, secondary, new RectangleF(view.X, center + 2, view.Width, 24), f);
+   }
+  }
+
   private void DrawSearchField(Graphics g) {
    float a = pickerMode ? 1f : (float)Math.Max(0, Math.Min(1, searchReveal.Value));
    Rectangle r = SearchRect();
-   TextField.DrawPill(g, r, r.Height / 2f, a, false);
+   using (var path = Ui.Squircle(r, r.Height / 2f))
+   using (var shade = new SolidBrush(Ui.WithAlpha(Theme.FieldShade, a * 0.72f)))
+   using (var edge = new Pen(Ui.WithAlpha(Theme.FieldLight, a), 1f)) {
+    g.FillPath(shade, path);
+    g.DrawPath(edge, path);
+   }
    // Magnifier glyph.
    float cx = r.X + 20, cy = r.Y + r.Height / 2f - 1;
    using (var pen = new Pen(Color.FromArgb((int)(170 * a), 235, 235, 245), 1.8f)) {
@@ -1221,9 +1103,17 @@ namespace MacDeskNative {
      string hint = pickerMode ? (app.Catalog.Loading ? "正在收集应用…" : "搜索应用，或粘贴路径 / 网址后回车") : "搜索（含其他文件夹）";
      using (var b = new SolidBrush(Ui.WithAlpha(Ui.SecondaryLabel, a))) g.DrawString(hint, searchFont, b, textRect, f);
     } else {
-     using (var b = new SolidBrush(Ui.WithAlpha(Ui.Label, a))) g.DrawString(searchQuery, searchFont, b, textRect, f);
-     float w = g.MeasureString(searchQuery, searchFont, new SizeF(textRect.Width, textRect.Height), StringFormat.GenericTypographic).Width;
-     using (var caret = new Pen(Ui.WithAlpha(Ui.Blue, a), 2f)) g.DrawLine(caret, textRect.X + w + 3, r.Y + 9, textRect.X + w + 3, r.Bottom - 9);
+     var clear = ClearSearchRect();
+     textRect.Width = Math.Max(1, clear.Left - textRect.Left - 4);
+     searchDisplay.Draw(g, textRect, searchFont, false, null, Ui.WithAlpha(Ui.Label, a));
+     float x = clear.Left + clear.Width / 2f, y = clear.Top + clear.Height / 2f;
+     using (var disc = new SolidBrush(Ui.WithAlpha(clear.Contains(mouseClient) ? Theme.Label : Theme.SecondaryLabel, a)))
+     using (var cross = new Pen(Ui.WithAlpha(Theme.MenuBackground, a), 1.6f)) {
+      g.FillEllipse(disc, x - 8, y - 8, 16, 16);
+      cross.StartCap = cross.EndCap = LineCap.Round;
+      g.DrawLine(cross, x - 3, y - 3, x + 3, y + 3);
+      g.DrawLine(cross, x + 3, y - 3, x - 3, y + 3);
+     }
     }
    }
   }
@@ -1256,7 +1146,8 @@ namespace MacDeskNative {
    int sizeInt = iconBox.Width, ix = iconBox.X, iy = iconBox.Y;
    var icon = new RectangleF(ix, iy, sizeInt, sizeInt);
 
-   if (!snapshot && tile.Select.Value > 0.01) {
+   bool lifted = !snapshot && tile == liveDrag;
+   if (!snapshot && !lifted && tile.Select.Value > 0.01) {
     var hl = new RectangleF(x + 4, y + 1, CellW - 8, CellH - 4);
     using (var path = Ui.Squircle(hl, 18))
     using (var b = new SolidBrush(Color.FromArgb((int)(40 * tile.Select.Value), 255, 255, 255))) g.FillPath(b, path);
@@ -1269,7 +1160,8 @@ namespace MacDeskNative {
     var plate = new RectangleF(cxf - IconPx / 2f - grow, cyf - IconPx / 2f - grow, IconPx + grow * 2, IconPx + grow * 2);
     float pr = IconPx * 0.2237f + grow * 0.8f;
     using (var path = Ui.Squircle(plate, pr))
-    using (var b = new SolidBrush(Color.FromArgb((int)(34 * h), 255, 255, 255))) g.FillPath(b, path);
+    using (var b = new SolidBrush(lifted ? Ui.WithAlpha(Theme.DragPlate, h) :
+     Color.FromArgb((int)(34 * h), 255, 255, 255))) g.FillPath(b, path);
     Material.Rim(g, plate, pr, 0.55f * h);
    }
 
@@ -1282,21 +1174,13 @@ namespace MacDeskNative {
    PanelEntry entry = tile.Entry;
    if (entry == null) return;
    Ui.DrawIcon(g, app.GetIcon(entry.Item, true), iconBox, fade, blitAttributes, blitMatrix);
+   if (lifted) return; // keep the carried label from crossing neighbours and their labels
 
    if (!snapshot && pickerMode) {
     bool inGroup = entry.Item.target != null && groupTargets.Contains(entry.Item.target);
-    var badge = new RectangleF(icon.Right - 15, icon.Top - 5, 22, 22);
-    if (inGroup) {
-     using (var b = new SolidBrush(Ui.Blue)) g.FillEllipse(b, badge);
-     using (var pen = new Pen(Color.White, 1.6f)) g.DrawEllipse(pen, badge);
-     using (var pen = new Pen(Color.White, 2.2f)) {
-      pen.StartCap = pen.EndCap = LineCap.Round; pen.LineJoin = LineJoin.Round;
-      g.DrawLines(pen, new[] { new PointF(badge.X + 6.2f, badge.Y + 11.4f), new PointF(badge.X + 9.6f, badge.Y + 14.6f), new PointF(badge.X + 15.8f, badge.Y + 7.8f) });
-     }
-    } else {
-     using (var b = new SolidBrush(Color.FromArgb(90, 0, 0, 0))) g.FillEllipse(b, badge);
-     using (var pen = new Pen(Color.FromArgb(210, 255, 255, 255), 1.5f)) g.DrawEllipse(pen, badge);
-    }
+    if (inGroup && selectedBadge == null) selectedBadge = MakePickerBadge(true);
+    if (!inGroup && emptyBadge == null) emptyBadge = MakePickerBadge(false);
+    Ui.Blit(g, inGroup ? selectedBadge : emptyBadge, iconBox.Right - 17, iconBox.Top - 7);
    }
 
    if (!snapshot && editing && !renamingFolderTitle && entry.Item.id == renamingItemId && entry.GroupId == renamingGroupId) {
@@ -1305,6 +1189,22 @@ namespace MacDeskNative {
    }
    string sub = entry.IsCrossGroup ? entry.GroupTitle : null;
    DrawLabel(g, entry.Item.title, sub, x, y + 8 + IconPx, fade, 1f);
+  }
+
+  private static Bitmap MakePickerBadge(bool selected) {
+   var image = new Bitmap(26, 26, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+   using (var g = Graphics.FromImage(image))
+   using (var fill = new SolidBrush(selected ? Ui.Blue : Color.FromArgb(90, 0, 0, 0)))
+   using (var edge = new Pen(selected ? Color.White : Color.FromArgb(210, 255, 255, 255), selected ? 1.6f : 1.5f)) {
+    Ui.PrepareQuality(g);
+    g.FillEllipse(fill, 2f, 2f, 22f, 22f);
+    g.DrawEllipse(edge, 2f, 2f, 22f, 22f);
+    if (selected) using (var pen = new Pen(Color.White, 2.2f)) {
+     pen.StartCap = pen.EndCap = LineCap.Round; pen.LineJoin = LineJoin.Round;
+     g.DrawLines(pen, new[] { new PointF(8.2f, 13.4f), new PointF(11.6f, 16.6f), new PointF(17.8f, 9.8f) });
+    }
+   }
+   return image;
   }
 
   private void DrawLabel(Graphics g, string text, string sub, float cellX, float iconBottom, float alpha, float baked) {
@@ -1330,6 +1230,9 @@ namespace MacDeskNative {
    if (outsideClicks == null) return;
    outsideClicks.Stop();
    if (!Visible) {
+    if (liveDrag != null) EndLiveDrag(null);
+    dropPointer = null;
+    app.ResetPanelIcons();
     pump.Stop();
     if (editing) CommitInlineRename(true);
     return;
@@ -1375,7 +1278,9 @@ namespace MacDeskNative {
    bool overButton = pickerMode
     ? (PickerDoneBounds().Contains(e.Location) || PickerFileBounds().Contains(e.Location) || PickerFolderBounds().Contains(e.Location))
     : TitleRect().Contains(e.Location);
-   bool changed = hit != hoveredTile;
+   var clear = ClearSearchRect();
+   overButton |= clear.Contains(e.Location);
+   bool changed = hit != hoveredTile || clear.Contains(e.Location) != clear.Contains(previous);
    hoveredTile = hit;
    Cursor = (hit != null || overButton) ? Cursors.Hand : Cursors.Default;
    if (pickerMode) {
@@ -1396,7 +1301,7 @@ namespace MacDeskNative {
 
   protected override void OnMouseDown(MouseEventArgs e) {
    base.OnMouseDown(e);
-   if (progress.Target < 1) return;
+   if (progress.Target < 1 || draggingItem) return;
    CompleteOpening(); // a click while it is still opening lands it at once
    e = ToPanel(e);
    if (editing) CommitInlineRename(true);
@@ -1404,6 +1309,7 @@ namespace MacDeskNative {
    TileView hit = HitTile(e.Location);
    if (hit != null && hit.Entry != null) selectedId = hit.Entry.Item.id;
    if (e.Button == MouseButtons.Left) {
+    clearPressed = ClearSearchRect().Contains(e.Location);
     pressedTile = hit;
     mouseDownPoint = e.Location;
     mouseArmed = hit != null;
@@ -1411,80 +1317,14 @@ namespace MacDeskNative {
    WakeAnimation();
   }
 
-  // --- Live reorder: the icon is picked up and follows the pointer; neighbours slide aside ---
-
-  private TileView liveDrag;
-  private float liveX, liveY;
-  private PointF liveGrab;
-
-  private void BeginLiveDrag(TileView tile, Point down, Point now) {
-   liveDrag = tile;
-   draggingItem = true;
-   dragSourceTileIndex = tile.SlotIndex;
-   dragHoverInsertIndex = tile.SlotIndex;
-   liveGrab = new PointF(down.X - tile.X.F, down.Y - (tile.Y.F - (float)scroll.Value));
-   hoveredTile = null;
-   Capture = true;
-   Cursor = Cursors.SizeAll;
-   UpdateLiveDrag(now);
-  }
-
-  private void UpdateLiveDrag(Point p) {
-   TileView tile = liveDrag;
-   if (tile == null) return;
-   // Carried out of the folder: hand over to a system drag so it can land on another folder.
-   Rectangle inside = new Rectangle(-24, TitleBand - 24, PanelSize.Width + 48, PanelSize.Height - TitleBand + 48);
-   if (!inside.Contains(p)) {
-    EndLiveDrag(null);
-    StartItemDrag(tile);
-    return;
-   }
-   liveX = p.X - liveGrab.X;
-   liveY = p.Y - liveGrab.Y + (float)scroll.Value;
-   Rectangle view = GridViewport();
-   float edge = p.Y < view.Top + 30 ? -10f : (p.Y > view.Bottom - 30 ? 10f : 0f);
-   if (edge != 0f) {
-    float maxScroll = Math.Max(0f, contentHeight - view.Height);
-    scroll.Target = Math.Max(0f, Math.Min(maxScroll, scroll.Target + edge));
-   }
-   var center = new PointF(liveX + CellW / 2f, liveY - (float)scroll.Value + 8 + IconPx / 2f);
-   int slot = LiveSlotAt(center, dragHoverInsertIndex);
-   if (slot >= 0 && slot != dragHoverInsertIndex) {
-    dragHoverInsertIndex = slot;
-    LayoutContent(false); // neighbours get new spring targets and glide into place
-   }
-   WakeAnimation();
-  }
-
-  // drop == null cancels (no change); otherwise commits the order shown on screen.
-  private void EndLiveDrag(Point? drop) {
-   TileView tile = liveDrag;
-   if (tile == null) return;
-   // Commit exactly the arrangement on screen (the gap the user sees), not a re-hit-test.
-   int slot = dragHoverInsertIndex;
-   int modelInsert = ModelInsertForSlot(slot);
-   bool commit = drop.HasValue && slot >= 0 && slot != dragSourceTileIndex && modelInsert >= 0 && tile.Entry != null;
-   string itemId = tile.Entry != null ? tile.Entry.Item.id : null;
-   liveDrag = null;
-   draggingItem = false;
-   dragSourceTileIndex = -1;
-   dragHoverInsertIndex = -1;
-   Capture = false;
-   Cursor = Cursors.Default;
-   if (commit && app.TryMoveItem(groupId, itemId, groupId, modelInsert)) RefreshData(); // tiles keep their springs and fly to the new order
-   else LayoutContent(false); // springs carry the icon back to its slot
-   WakeAnimation();
-  }
-
-  protected override void OnMouseCaptureChanged(EventArgs e) {
-   base.OnMouseCaptureChanged(e);
-   if (!Capture && liveDrag != null) EndLiveDrag(null);
-  }
-
   protected override void OnMouseUp(MouseEventArgs e) {
    if (progress.Target < 1) { base.OnMouseUp(e); return; }
    e = ToPanel(e);
-   if (liveDrag != null && e.Button == MouseButtons.Left) { EndLiveDrag(e.Location); base.OnMouseUp(e); return; }
+   if (liveDrag != null) {
+    if (e.Button == MouseButtons.Left) EndLiveDrag(e.Location);
+    base.OnMouseUp(e);
+    return;
+   }
    base.OnMouseUp(e);
    TileView activePress = pressedTile;
    bool wasArmed = mouseArmed;
@@ -1493,6 +1333,9 @@ namespace MacDeskNative {
    WakeAnimation();
 
    if (e.Button == MouseButtons.Left) {
+    bool clear = clearPressed && ClearSearchRect().Contains(e.Location);
+    clearPressed = false;
+    if (clear) { ChangeQuery(""); return; }
     if (pickerMode) {
      if (PickerDoneBounds().Contains(e.Location)) { ExitPickerMode(); return; }
      if (PickerFileBounds().Contains(e.Location)) { app.PickFilesToAdd(groupId); return; }
@@ -1556,20 +1399,14 @@ namespace MacDeskNative {
    WakeAnimation();
   }
 
-  private void EnsureSelectedVisible() {
-   if (selectedId == null) return;
+  private void EnsureSelectedVisible(int index) {
    Rectangle view = GridViewport();
-   foreach (TileView t in tiles) {
-    if (t.Entry != null && t.Entry.Item.id == selectedId) {
-     float top = t.Target.Y - view.Y;
-     float bottom = t.Target.Bottom - view.Y;
-     if (top < scroll.Target) scroll.Target = Math.Max(0f, top - 12f);
-     else if (bottom > scroll.Target + view.Height) scroll.Target = Math.Min(Math.Max(0f, contentHeight - view.Height), bottom - view.Height + 12f);
-     scrollbarHold = 0.6;
-     WakeAnimation();
-     break;
-    }
-   }
+   float top = (index / gridColumns) * (CellH + GapY);
+   float bottom = top + CellH;
+   if (top < scroll.Target) scroll.Target = Math.Max(0f, top - 12f);
+   else if (bottom > scroll.Target + view.Height) scroll.Target = Math.Min(Math.Max(0f, contentHeight - view.Height), bottom - view.Height + 12f);
+   scrollbarHold = 0.6;
+   WakeAnimation();
   }
 
   // --- Picker / search ------------------------------------------------------------------
@@ -1678,192 +1515,6 @@ namespace MacDeskNative {
    WakeAnimation();
   }
 
-  // --- Drag & drop ----------------------------------------------------------------------
-
-  private void StartItemDrag(TileView tile) {
-   if (tile == null || tile.Entry == null || tile.Entry.IsCrossGroup) return;
-   Exception failure = null;
-   draggingItem = true;
-   dragSourceTileIndex = tile.SlotIndex;
-   dragHoverInsertIndex = tile.SlotIndex;
-   WakeAnimation();
-   try {
-    DataObject data = new DataObject();
-    data.SetData(ItemFormat, groupId + "\n" + tile.Entry.Item.id);
-    PerformItemDrag(this, data);
-   } catch (Exception ex) { failure = ex; } finally {
-    draggingItem = false;
-    dragSourceTileIndex = -1;
-    dragHoverInsertIndex = -1;
-    ClearDropFeedback();
-    LayoutContent(false);
-    WakeAnimation();
-   }
-   if (failure != null) app.ReportError(failure);
-  }
-
-  protected virtual DragDropEffects PerformItemDrag(Control source, IDataObject data) {
-   return source.DoDragDrop(data, DragDropEffects.Move);
-  }
-
-  private void AttachDrop(Control control) {
-   control.AllowDrop = true;
-   control.DragEnter += DragOverContent;
-   control.DragOver += DragOverContent;
-   control.DragLeave += delegate { ClearDropFeedback(); };
-   control.DragDrop += DropContent;
-  }
-
-  private sealed class DropPayload {
-   internal string SourceGroup, ItemId, Url;
-   internal string[] Paths;
-   internal DragDropEffects Effect;
-  }
-
-  private DropPayload ReadDropPayload(IDataObject data, DragDropEffects allowed) {
-   if (group == null || data == null || allowed == DragDropEffects.None) return null;
-   if (data.GetDataPresent(ItemFormat)) {
-    if ((allowed & DragDropEffects.Move) == 0) return null;
-    string value = data.GetData(ItemFormat) as string;
-    if (value == null) return null;
-    string[] parts = value.Split(new char[] { '\n' });
-    if (parts.Length != 2 || parts[0].Length == 0 || parts[1].Length == 0) return null;
-    foreach (DeskGroup candidate in app.Data.groups)
-     if (candidate.id == parts[0])
-      foreach (DeskItem entry in candidate.items)
-       if (entry.id == parts[1])
-        return new DropPayload { SourceGroup = parts[0], ItemId = parts[1], Effect = DragDropEffects.Move };
-    return null;
-   }
-   if (data.GetDataPresent(DataFormats.FileDrop)) {
-    if ((allowed & DragDropEffects.Link) == 0) return null;
-    string[] paths = data.GetData(DataFormats.FileDrop) as string[];
-    if (paths == null || paths.Length == 0) return null;
-    foreach (string path in paths) if (String.IsNullOrWhiteSpace(path)) return null;
-    return new DropPayload { Paths = (string[])paths.Clone(), Effect = DragDropEffects.Link };
-   }
-   if (!data.GetDataPresent(DataFormats.UnicodeText)) return null;
-   DragDropEffects effect = (allowed & DragDropEffects.Link) != 0 ? DragDropEffects.Link :
-    ((allowed & DragDropEffects.Copy) != 0 ? DragDropEffects.Copy : DragDropEffects.None);
-   if (effect == DragDropEffects.None) return null;
-   string url = data.GetData(DataFormats.UnicodeText) as string;
-   Uri uri;
-   if (url == null || !Uri.TryCreate(url.Trim(), UriKind.Absolute, out uri) ||
-       (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)) return null;
-   return new DropPayload { Url = uri.AbsoluteUri, Effect = effect };
-  }
-
-  private int ComputeDropSlot(Point client, out int modelInsertIndex) {
-   modelInsertIndex = -1;
-   Rectangle view = GridViewport();
-   if (!view.Contains(client)) return -1;
-   int movable = 0;
-   foreach (var t in tiles) if (!t.IsPlus) movable++;
-   int bestSlot = movable;
-   float bestDist = float.MaxValue;
-   float left = FolderLayout.GridLeft(view, gridColumns);
-   for (int i = 0; i < movable; i++) {
-    // Compare against the unshifted logical slot so the live reflow cannot oscillate.
-    float sx = left + (i % gridColumns) * (CellW + GapX) + CellW * 0.5f;
-    float sy = view.Y + (i / gridColumns) * (CellH + GapY) - (float)scroll.Value + CellH * 0.5f;
-    float d = (client.X - sx) * (client.X - sx) + (client.Y - sy) * (client.Y - sy);
-    if (d < bestDist) { bestDist = d; bestSlot = i; }
-   }
-   modelInsertIndex = ModelInsertForSlot(bestSlot);
-   return bestSlot;
-  }
-
-  // Map a visual slot back to the folder's real item index. Slots are positions in the
-  // (possibly search-filtered) list, so they must never be used as model indices directly.
-  private int ModelInsertForSlot(int slot) {
-   if (slot < 0 || slot >= filtered.Count || filtered[slot].GroupId != groupId) return -1;
-   int target = filtered[slot].Index;
-   bool sameFolderDrag = dragSourceTileIndex >= 0 && dragSourceTileIndex < filtered.Count && filtered[dragSourceTileIndex].GroupId == groupId;
-   // Same-folder reorder: TryMoveItem decrements insertIndex when old < insertIndex.
-   return sameFolderDrag && filtered[dragSourceTileIndex].Index < target ? target + 1 : target;
-  }
-
-  // Live reorder target, iOS style: the gap moves only once the carried icon's centre is
-  // clearly inside another cell (cells shrunk by a margin = hysteresis), so hovering near a
-  // border never makes the neighbours shuffle back and forth. Past the last icon = last slot.
-  private int LiveSlotAt(PointF center, int current) {
-   Rectangle view = GridViewport();
-   int movable = 0;
-   foreach (var t in tiles) if (!t.IsPlus) movable++;
-   if (movable == 0) return current;
-   float left = FolderLayout.GridLeft(view, gridColumns), top = view.Y - (float)scroll.Value;
-   RectangleF last = RectangleF.Empty;
-   for (int i = 0; i < movable; i++) {
-    var cell = new RectangleF(left + (i % gridColumns) * (CellW + GapX), top + (i / gridColumns) * (CellH + GapY), CellW, CellH);
-    last = cell;
-    cell.Inflate(-16, -18);
-    if (cell.Contains(center)) return i;
-   }
-   if (center.Y > last.Bottom || (center.Y > last.Top && center.X > last.Right)) return movable - 1;
-   return current;
-  }
-
-  private void DragOverContent(object sender, DragEventArgs e) {
-   e.Effect = DragDropEffects.None;
-   try {
-    DropPayload payload = ReadDropPayload(e.Data, e.AllowedEffect);
-    if (payload == null) { ClearDropFeedback(); return; }
-    Point client = ToPanel(PointToClient(new Point(e.X, e.Y)));
-    Rectangle view = GridViewport();
-    if (view.Contains(client)) {
-     float delta = client.Y < view.Top + 28 ? -14f : (client.Y > view.Bottom - 28 ? 14f : 0f);
-     if (delta != 0f) {
-      float maxScroll = Math.Max(0f, contentHeight - view.Height);
-      scroll.Target = Math.Max(0f, Math.Min(maxScroll, scroll.Target + delta));
-     }
-    }
-    int modelInsert;
-    int hoverSlot = ComputeDropSlot(client, out modelInsert);
-    if (hoverSlot != dragHoverInsertIndex) {
-     dragHoverInsertIndex = hoverSlot;
-     LayoutContent(false);
-    }
-    backgroundDrop = payload.ItemId == null || payload.SourceGroup != groupId;
-    e.Effect = payload.Effect;
-    WakeAnimation();
-   } catch (Exception) {
-    e.Effect = DragDropEffects.None;
-    ClearDropFeedback();
-   }
-  }
-
-  private void DropContent(object sender, DragEventArgs e) {
-   e.Effect = DragDropEffects.None;
-   try {
-    DropPayload payload = ReadDropPayload(e.Data, e.AllowedEffect);
-    if (payload == null) return;
-    int index;
-    ComputeDropSlot(ToPanel(PointToClient(new Point(e.X, e.Y))), out index);
-    bool committed;
-    if (payload.ItemId != null)
-     committed = app.TryMoveItem(payload.SourceGroup, payload.ItemId, groupId, index);
-    else if (payload.Paths != null)
-     committed = app.TryAddPaths(groupId, payload.Paths, index);
-    else
-     committed = app.TryAddUrl(groupId, payload.Url, index);
-    if (committed) e.Effect = payload.Effect;
-   } catch (Exception ex) {
-    e.Effect = DragDropEffects.None;
-    app.ReportError(ex);
-   } finally {
-    ClearDropFeedback();
-   }
-  }
-
-  private void ClearDropFeedback() {
-   backgroundDrop = false;
-   if (dragHoverInsertIndex != -1 && !draggingItem) {
-    dragHoverInsertIndex = -1;
-    LayoutContent(false);
-   }
-   WakeAnimation();
-  }
-
   // --- Menus ----------------------------------------------------------------------------
 
   private EventHandler MenuAction(Action action) {
@@ -1914,7 +1565,6 @@ namespace MacDeskNative {
    string itemGroupId = entry.GroupId;
    DeskItem item = entry.Item;
    string itemId = item.id;
-   int index = entry.Index;
    ContextMenuStrip menu = NewMenu();
 
    menu.Items.Add("打开", null, MenuAction(delegate { app.Launch(itemGroupId, itemId); }));
@@ -1932,19 +1582,20 @@ namespace MacDeskNative {
    }
    menu.Items.Add(item.type == "url" ? "复制网址" : "复制路径", null, MenuAction(delegate { app.RunEntryAction(delegate { if (!String.IsNullOrEmpty(item.target)) Clipboard.SetText(item.target); }, false); }));
 
+   menu.Items.Add(new ToolStripSeparator());
+   ToolStripMenuItem move = new ToolStripMenuItem("移到文件夹");
+   foreach (DeskGroup other in app.Data.groups) {
+    if (other.id == itemGroupId) continue;
+    string target = other.id;
+    move.DropDownItems.Add((other.title ?? "未命名").Replace("&", "&&"), null, MenuAction(delegate { app.MoveItem(itemGroupId, itemId, target, -1); }));
+   }
+   move.Enabled = move.DropDownItems.Count > 0;
+   PanelDrawing.StyleDropDown(move);
+   menu.Items.Add(move);
    if (!entry.IsCrossGroup) {
-    menu.Items.Add(new ToolStripSeparator());
-    ToolStripMenuItem move = new ToolStripMenuItem("移到文件夹");
-    foreach (DeskGroup other in app.Data.groups) {
-     if (other.id == groupId) continue;
-     string target = other.id;
-     move.DropDownItems.Add((other.title ?? "未命名").Replace("&", "&&"), null, MenuAction(delegate { app.MoveItem(groupId, itemId, target, -1); }));
-    }
-    move.Enabled = move.DropDownItems.Count > 0;
-    PanelDrawing.StyleDropDown(move);
-    menu.Items.Add(move);
-    int previous = index > 0 ? group.items.FindLastIndex(index - 1, candidate => candidate.type == "app") : -1;
-    int next = group.items.FindIndex(index + 1, candidate => candidate.type == "app");
+    int slot = filtered.IndexOf(entry);
+    int previous = slot > 0 ? filtered[slot - 1].Index : -1;
+    int next = slot >= 0 && slot + 1 < localAppCount ? filtered[slot + 1].Index : -1;
     ToolStripItem up = menu.Items.Add("前移", null, MenuAction(delegate { app.MoveItem(groupId, itemId, groupId, previous); }));
     up.Enabled = previous >= 0;
     ToolStripItem down = menu.Items.Add("后移", null, MenuAction(delegate { app.MoveItem(groupId, itemId, groupId, next + 1); }));
@@ -1996,37 +1647,55 @@ namespace MacDeskNative {
    return HandleKey(keyData) || base.ProcessCmdKey(ref msg, keyData);
   }
 
+  private void ChangeQuery(string value) {
+   searchQuery = value;
+   // The caret is always at the end. Keep very large pastes out of GDI+ measurement
+   // while searching and submitting the complete path.
+   int start = Math.Max(0, value.Length - 256);
+   if (start > 0 && char.IsLowSurrogate(value[start])) start--;
+   searchDisplay.Reset(value.Substring(start), false);
+   selectedId = null;
+   keyboardSelection = false;
+   if (pickerMode) scroll.Snap(0);
+   else scroll.Target = 0;
+   RefreshData();
+   PlaceIme();
+  }
+
   // Characters typed while the folder is open (routed from the desktop layer).
   internal bool HandleChar(char c) {
+   if (draggingItem) return true;
    if (editing) { HandleEditChar(c); return true; }
-   if (char.IsControl(c)) return false;
+   string input = TextField.ReadChar(c, ref pendingSearchHigh);
+   if (input == null) return !char.IsControl(c);
    if (!pickerMode && !searchActive && c >= '1' && c <= '9') {
     int idx = c - '1';
     if (idx < filtered.Count) { app.Launch(filtered[idx].GroupId, filtered[idx].Item.id); return true; }
    }
    // Type-to-search: any printable character opens the search field.
    searchActive = true;
-   searchQuery += c;
-   scroll.Target = 0;
-   RefreshData();
-   PlaceIme();
+   ChangeQuery(searchQuery + input);
    return true;
   }
 
   // Command keys while the folder is open (routed from the desktop layer).
   internal bool HandleKey(Keys keyData) {
+   pendingSearchHigh = '\0';
+   if (liveDrag != null) {
+    if (keyData == Keys.Escape) EndLiveDrag(null);
+    return true;
+   }
    if (editing) return HandleEditKey(keyData);
 
    if (keyData == Keys.Escape) {
     if (pickerMode) {
-     if (searchQuery.Length > 0) { searchQuery = ""; RefreshData(); }
+     if (searchQuery.Length > 0) ChangeQuery("");
      else ExitPickerMode();
      return true;
     }
     if (searchActive || searchQuery.Length > 0) {
      searchActive = false;
-     searchQuery = "";
-     RefreshData();
+     ChangeQuery("");
      return true;
     }
     app.ClosePanel();
@@ -2035,14 +1704,13 @@ namespace MacDeskNative {
    if (keyData == (Keys.Control | Keys.F)) {
     if (pickerMode) return true;
     searchActive = !searchActive;
-    if (!searchActive && searchQuery.Length > 0) { searchQuery = ""; RefreshData(); }
+    if (!searchActive && searchQuery.Length > 0) ChangeQuery("");
     else WakeAnimation();
     return true;
    }
    if (keyData == Keys.Back && (searchActive || pickerMode)) {
     if (searchQuery.Length > 0) {
-     searchQuery = searchQuery.Substring(0, searchQuery.Length - 1);
-     RefreshData();
+     ChangeQuery(searchQuery.Substring(0, TextField.PreviousBoundary(searchQuery, searchQuery.Length)));
     } else if (!pickerMode) {
      searchActive = false;
      WakeAnimation();
@@ -2050,8 +1718,7 @@ namespace MacDeskNative {
     return true;
    }
    if (keyData == (Keys.Control | Keys.Back) && (searchActive || pickerMode)) {
-    searchQuery = "";
-    RefreshData();
+    ChangeQuery("");
     return true;
    }
    if (keyData == (Keys.Control | Keys.N)) {
@@ -2070,7 +1737,7 @@ namespace MacDeskNative {
     string raw = (searchQuery ?? "").Trim().Trim('"');
     if (DeskService.LooksLikeTarget(raw)) {
      bool ok = raw.StartsWith("http", StringComparison.OrdinalIgnoreCase) ? app.TryAddUrl(groupId, raw, -1) : app.TryAddPaths(groupId, new[] { raw }, -1);
-     if (ok) { searchQuery = ""; RefreshData(); }
+     if (ok) ChangeQuery("");
      return true;
     }
     if (selectedId != null) {
@@ -2100,8 +1767,7 @@ namespace MacDeskNative {
     string clip = "";
     try { clip = Clipboard.GetText() ?? ""; } catch { }
     searchActive = true;
-    searchQuery += clip.Replace('\r', ' ').Replace('\n', ' ');
-    RefreshData();
+    if (clip.Length > 0) ChangeQuery(searchQuery + clip.Replace('\r', ' ').Replace('\n', ' '));
     return true;
    }
    return false;
@@ -2111,14 +1777,10 @@ namespace MacDeskNative {
    if (filtered.Count == 0) return;
    keyboardSelection = true;
    int current = filtered.FindIndex(v => v.Item.id == selectedId);
-   if (current < 0) {
-    selectedId = filtered[0].Item.id;
-   } else {
-    int delta = arrow == Keys.Left ? -1 : (arrow == Keys.Right ? 1 : (arrow == Keys.Up ? -gridColumns : gridColumns));
-    int next = Math.Max(0, Math.Min(filtered.Count - 1, current + delta));
-    selectedId = filtered[next].Item.id;
-   }
-   EnsureSelectedVisible();
+   int delta = arrow == Keys.Left ? -1 : (arrow == Keys.Right ? 1 : (arrow == Keys.Up ? -gridColumns : gridColumns));
+   int next = current < 0 ? 0 : Math.Max(0, Math.Min(filtered.Count - 1, current + delta));
+   selectedId = filtered[next].Item.id;
+   EnsureSelectedVisible(next);
    WakeAnimation();
   }
 
@@ -2136,6 +1798,9 @@ namespace MacDeskNative {
      material = sheetCacheMaterial = null;
     if (sheetCache != null) { sheetCache.Dispose(); sheetCache = null; }
     if (titleCache != null) { titleCache.Dispose(); titleCache = null; }
+    if (pickerToolbar != null) pickerToolbar.Dispose();
+    if (selectedBadge != null) selectedBadge.Dispose();
+    if (emptyBadge != null) emptyBadge.Dispose();
     blitAttributes.Dispose();
     transitionAttributes.Dispose();
     if (tileBody != null) { tileBody.Dispose(); tileBody = null; }

@@ -29,25 +29,39 @@ namespace MacDeskNative {
    return day.Year == today.Year ? MonthDay(day) : day.Year + "年" + MonthDay(day);
   }
 
-  /// The reminder check: an empty ring while open; when done (progress -> 1) a blue disc grows
-  /// in from the centre and the tick is drawn on top. progress may overshoot (springy).
-  public static void DrawCheck(Graphics g, PointF center, float diameter, float progress, Color ring, float alpha) {
-   if (alpha <= 0.01f) return;
-   float r = diameter / 2f;
-   float fill = Math.Max(0f, Math.Min(1.12f, progress));
-   if (fill < 0.98f)
-    using (var pen = new Pen(Ui.WithAlpha(ring, alpha * (1 - Math.Min(1f, fill))), 1.6f))
-     g.DrawEllipse(pen, center.X - r + 0.8f, center.Y - r + 0.8f, diameter - 1.6f, diameter - 1.6f);
-   if (fill <= 0.01f) return;
-   float d = diameter * fill;
-   using (var b = new SolidBrush(Ui.WithAlpha(Theme.Blue, alpha))) g.FillEllipse(b, center.X - d / 2f, center.Y - d / 2f, d, d);
-   float tick = Math.Max(0f, Math.Min(1f, (progress - 0.35f) / 0.5f));
-   if (tick <= 0.01f) return;
-   var a = new PointF(center.X - r * 0.42f, center.Y + r * 0.02f);
-   var m = new PointF(center.X - r * 0.1f, center.Y + r * 0.34f);
-   var e = new PointF(center.X + r * 0.45f, center.Y - r * 0.3f);
-   using (var pen = new Pen(Ui.WithAlpha(Color.White, alpha * tick), 2f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
-    g.DrawLines(pen, new[] { a, m, e });
+  // One set of drawing resources per view. Use the same pixels for animated,
+  // hovered and settled rows without creating pens for each visible reminder.
+  internal sealed class CheckPainter : IDisposable {
+   readonly Pen outline = new Pen(Theme.TertiaryLabel, 1.6f);
+   readonly SolidBrush disc = new SolidBrush(Theme.Blue);
+   readonly Pen stroke = new Pen(Color.White, 2f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
+   readonly PointF[] points = new PointF[3];
+
+   internal void Draw(Graphics g, PointF center, float diameter, float progress, Color ring, float alpha) {
+    if (alpha <= 0.01f) return;
+    float r = diameter / 2f;
+    float fill = Math.Max(0f, Math.Min(1.12f, progress));
+    if (fill < 0.98f) {
+     var color = Ui.WithAlpha(ring, alpha * (1 - fill));
+     if (outline.Color != color) outline.Color = color;
+     g.DrawEllipse(outline, center.X - r + 0.8f, center.Y - r + 0.8f, diameter - 1.6f, diameter - 1.6f);
+    }
+    if (fill <= 0.01f) return;
+    float d = diameter * fill;
+    Color blue = Ui.WithAlpha(Theme.Blue, alpha);
+    if (disc.Color != blue) disc.Color = blue;
+    g.FillEllipse(disc, center.X - d / 2f, center.Y - d / 2f, d, d);
+    float tick = Math.Max(0f, Math.Min(1f, (progress - 0.35f) / 0.5f));
+    if (tick <= 0.01f) return;
+    points[0] = new PointF(center.X - r * 0.42f, center.Y + r * 0.02f);
+    points[1] = new PointF(center.X - r * 0.1f, center.Y + r * 0.34f);
+    points[2] = new PointF(center.X + r * 0.45f, center.Y - r * 0.3f);
+    Color white = Ui.WithAlpha(Color.White, alpha * tick);
+    if (stroke.Color != white) stroke.Color = white;
+    g.DrawLines(stroke, points);
+   }
+
+   public void Dispose() { outline.Dispose(); stroke.Dispose(); disc.Dispose(); }
   }
 
   /// The "add" glyph: a filled blue disc with a white plus.

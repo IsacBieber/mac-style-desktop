@@ -8,7 +8,7 @@ if (-not (Test-Path $csc)) { throw 'csc.exe not found; install .NET Framework 4.
 $src = Join-Path $PSScriptRoot 'src'
 $core = @(Get-ChildItem (Join-Path $src 'Core') -Filter *.cs | Sort-Object Name | ForEach-Object FullName)
 $ui = @(Get-ChildItem (Join-Path $src 'UI'), (Join-Path $src 'Host') -Filter *.cs -Recurse | Sort-Object FullName | ForEach-Object FullName)
-$common = @('/nologo', '/langversion:4', '/codepage:65001', '/optimize+', '/warnaserror+')
+$common = @('/nologo', '/langversion:4', '/codepage:65001', '/optimize+', '/warnaserror+', '/reference:System.Runtime.Serialization.dll')
 
 # 1) Backend boundary check: Core must compile on its own, WITHOUT System.Windows.Forms.
 #    If anyone makes the backend depend on UI code, the build stops here.

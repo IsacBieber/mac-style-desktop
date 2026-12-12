@@ -427,6 +427,26 @@ namespace MacDeskNative {
    return frame;
   }
 
+  internal Bitmap TintedImage(float opacity, Color tint) {
+   var pixels = new Bitmap(Image.Width, Image.Height, PixelFormat.Format32bppPArgb);
+   try {
+    using (var g = Graphics.FromImage(pixels))
+    using (var alpha = new ImageAttributes()) {
+     alpha.SetColorMatrix(new ColorMatrix { Matrix33 = opacity });
+     g.CompositingMode = CompositingMode.SourceCopy;
+     g.DrawImage(Image, new Rectangle(Point.Empty, pixels.Size), 0, 0, pixels.Width, pixels.Height, GraphicsUnit.Pixel, alpha);
+     g.CompositingMode = CompositingMode.SourceOver;
+     using (var overlay = new SolidBrush(tint)) g.FillRectangle(overlay, 0, 0, pixels.Width, pixels.Height);
+    }
+    return pixels;
+   } catch { pixels.Dispose(); throw; }
+  }
+
+  internal Bitmap CopyWidgetRegion(Rectangle region) {
+   region.Offset(-Area.X, -Area.Y);
+   using (var tinted = TintedImage(0.30f, Material.WidgetTint)) return ExpandBlur(tinted, Area.Size, region);
+  }
+
   public Bitmap CopyRegion(Rectangle region) {
    region.Offset(-Area.X, -Area.Y);
    return ExpandBlur(Image, Area.Size, region);
@@ -501,7 +521,7 @@ namespace MacDeskNative {
      lowerIndex = y1;
     }
     uint fraction = (uint)(sample & 255);
-    for (int x = 0; x < row.Length; x++) row[x] = MixOpaque(upper[x], lower[x], fraction);
+    for (int x = 0; x < row.Length; x++) row[x] = MixUniformAlpha(upper[x], lower[x], fraction);
     Marshal.Copy(row, 0, IntPtr.Add(output, y * stride), region.Width);
    }
   }
@@ -515,16 +535,17 @@ namespace MacDeskNative {
    int offset = y * width;
    for (int x = 0; x < columns.Length; x++) {
     int column = columns[x], x0 = column >> 8;
-    destination[x] = MixOpaque(source[offset + x0], source[offset + Math.Min(width - 1, x0 + 1)], (uint)(column & 255));
+    destination[x] = MixUniformAlpha(source[offset + x0], source[offset + Math.Min(width - 1, x0 + 1)], (uint)(column & 255));
    }
   }
 
-  static int MixOpaque(int a, int b, uint fraction) {
+  // Both the opaque blur and the tinted widget texture have constant alpha.
+  static int MixUniformAlpha(int a, int b, uint fraction) {
    const uint rb = 0x00ff00ff, green = 0x0000ff00;
    uint left = unchecked((uint)a), right = unchecked((uint)b), inverse = 256 - fraction;
    uint redBlue = (((left & rb) * inverse + (right & rb) * fraction + 0x00800080u) >> 8) & rb;
    uint g = (((left & green) * inverse + (right & green) * fraction + 0x00008000u) >> 8) & green;
-   return unchecked((int)(0xff000000u | redBlue | g));
+   return unchecked((int)((left & 0xff000000u) | redBlue | g));
   }
 
   static void BoxH(int[] px, int w, int h, int r) {
@@ -689,16 +710,7 @@ namespace MacDeskNative {
     Dispose();
     source = wallpaper;
     if (source != null) {
-     using (var pixels = new Bitmap(source.Image.Width, source.Image.Height, PixelFormat.Format32bppPArgb))
-     using (var g = Graphics.FromImage(pixels))
-     using (var alpha = new ImageAttributes()) {
-      alpha.SetColorMatrix(new ColorMatrix { Matrix33 = opacity });
-      g.CompositingMode = CompositingMode.SourceCopy;
-      g.DrawImage(source.Image, new Rectangle(Point.Empty, pixels.Size), 0, 0, pixels.Width, pixels.Height, GraphicsUnit.Pixel, alpha);
-      g.CompositingMode = CompositingMode.SourceOver;
-      using (var overlay = new SolidBrush(tint)) g.FillRectangle(overlay, 0, 0, pixels.Width, pixels.Height);
-      brush = new TextureBrush(pixels, WrapMode.Clamp);
-     }
+     using (var pixels = source.TintedImage(opacity, tint)) brush = new TextureBrush(pixels, WrapMode.Clamp);
      alignedOrigin = new Point(int.MinValue, int.MinValue);
     }
    }
@@ -735,6 +747,33 @@ namespace MacDeskNative {
    if (backdrop != null) g.FillPath(backdrop, shape);
    else using (var b = new SolidBrush(fallback)) g.FillPath(b, shape);
    if (tint.A > 0) using (var b = new SolidBrush(tint)) g.FillPath(b, shape);
+  }
+
+  // The backdrop is already sampled at screen resolution. Blit the three integral
+  // rectangles and let GDI+ antialias only the four corners. Alternate fill removes
+  // the rectangles from the curved path so translucent pixels are blended once.
+  public static void FillAligned(Graphics g, Rectangle rect, float radius, Bitmap pixels, Point source) {
+   int inset = (int)Math.Ceiling(Ui.SquircleCorner(rect, radius)) + 1;
+   using (var path = Ui.Squircle(rect, radius))
+   using (var brush = new TextureBrush(pixels, WrapMode.Clamp)) {
+    brush.TranslateTransform(rect.X - source.X, rect.Y - source.Y);
+    if (rect.Width > 2 * inset && rect.Height > 2 * inset) {
+     var middle = new Rectangle(rect.Left + inset, rect.Top, rect.Width - 2 * inset, rect.Height);
+     var left = new Rectangle(rect.Left, rect.Top + inset, inset, rect.Height - 2 * inset);
+     var right = new Rectangle(rect.Right - inset, left.Top, inset, left.Height);
+     var im = g.InterpolationMode;
+     var pm = g.PixelOffsetMode;
+     g.InterpolationMode = InterpolationMode.NearestNeighbor;
+     g.PixelOffsetMode = PixelOffsetMode.Half;
+     foreach (var area in new[] { middle, left, right }) {
+      path.AddRectangle(area);
+      g.DrawImage(pixels, area, area.X - rect.X + source.X, area.Y - rect.Y + source.Y, area.Width, area.Height, GraphicsUnit.Pixel);
+     }
+     g.InterpolationMode = im;
+     g.PixelOffsetMode = pm;
+    }
+    g.FillPath(brush, path);
+   }
   }
 
   // Hairline rim: brighter at the top like light catching the edge of glass.

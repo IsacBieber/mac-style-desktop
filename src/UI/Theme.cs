@@ -34,6 +34,7 @@ namespace MacDeskNative {
   public static readonly Color FieldShade = Color.FromArgb(96, 0, 0, 0);
   public static readonly Color FieldLight = Color.FromArgb(24, 255, 255, 255);
   public static readonly Color Selection = Color.FromArgb(150, 10, 132, 255);
+  public static readonly Color DragPlate = Color.FromArgb(200, 48, 51, 58);
 
   // ---- Menus (solid, like macOS dark menus) ------------------------------------------
   public static readonly Color MenuBackground = Color.FromArgb(38, 38, 42);

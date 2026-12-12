@@ -38,20 +38,22 @@ DeskTodo    { id, title, done, due: ""|"yyyy-MM-dd", created, completed }   // �
 
 - 小写字段名就是 JSON 字段名，**不要改名**；要改结构请提升 `version` 并在 `DesktopStore.Migrate` 里做迁移。
 - 版本 1 → 2：读入时在内存里补上空的 `todos`，下一次保存写成版本 2。旧版 exe 读到版本 2 会拒绝加载（不会悄悄丢掉提醒事项）。
-- 提醒事项校验：标题非空、不超过 200 字、不含换行和控制字符；`due` 为空或真实存在的日期；最多 5000 条；id 与分类、条目共用同一个 id 空间。
+- 提醒事项最多 5000 条。标题非空，最多 200 个 UTF-16 代码单元，不能包含回车、换行或空字符。备注键和非空的 `due` 都必须是实际存在的公历日期，格式为 `yyyy-MM-dd`。
 - id 只允许 `[A-Za-z0-9_-]`，全局唯一（分类和条目共用一个 id 空间），新 id 用 `DesktopStore.NewId()`。
 - `target`：`url` 必须是完整 http/https；其余类型必须是绝对路径（`C:\…` 或 `\\server\share\…`）。
 - 校验规则全部在 `DesktopStore.Validate`，任何写入都会经过它。
 
 ## 存储保证（`DesktopStore.cs`）
 
-`Edit(mutation)`：克隆 → 修改 → 校验 → 序列化 → 跨进程互斥锁 → 与磁盘 SHA256 比对（被外部改过就拒绝）→ 写带时间戳的备份到 `Backups\` → `File.Replace` 原子替换。任何一步失败，内存和磁盘都保持原样。
+每个存储实例在写入锁内复用 ID 校验集合与字节缓冲区。新文件写入临时路径并执行 `Flush(true)` 后，同一缓冲区用于核对旧文件并复制备份。旧文件长度不同会直接报冲突，长度相同仍须通过 SHA256 校验。绝不会把缓冲区容量当作有效文件长度。写入结束时清空保留的缓冲区。容量超过 8 MiB，或超过 64 KiB 且有效文件不足容量四分之一时，释放该缓冲区。容量上限只限制常驻复用空间，文件格式与大小限制不变。
 
-备份保留：每次保存成功后清理 `Backups\`，保留最新 50 份，再加最近 30 天里每天最新的 1 份。清理失败不影响保存，文件名不符合 `data-yyyyMMdd-…json` 的文件不会被动。
+`Edit(mutation)` 在跨进程互斥锁内克隆、修改并校验数据，用 `DataContractJsonSerializer` 直接写出 UTF-8，在临时文件落盘后比对原文件的 SHA256。检测到外部修改时拒绝覆盖。已有配置会先按原始字节备份到 `Backups\`，再用 `File.Replace` 原子替换。首次保存用 `File.Move`。保存成功后才发布新的内存快照。读取沿用 `JavaScriptSerializer`，兼容版本 1 和 2。
+
+每次保存成功后清理 `Backups\`，保留最新 50 份，再加最近 30 天里每天最新的 1 份。只处理完整匹配 `data-yyyyMMdd-HHmmss-fffffff-<32 位小写十六进制 GUID>.json` 且时间有效的文件。手工副本可使用其他名称，例如 `data-20261123-manual.json`。清理失败不影响保存。
 
 ## 唯一入口：`DeskService`
 
-前端持有一个 `DeskService`（`AppController.Service`），订阅 `Changed` 刷新界面。所有方法都同步执行，**失败抛异常、成功后触发 `Changed`**。
+前端持有一个 `DeskService`（`AppController.Service`），订阅 `Changed` 刷新界面。服务方法同步执行，写入失败抛异常，成功提交后触发 `Changed`。文件夹名、提醒标题、到期日、完成状态或备注没有变化时，对应的单项设置会跳过保存和通知。
 
 `Changed` 的参数是 `DeskChangedEventArgs`，`Kinds` 说明这次改了什么：`Groups`（文件夹与入口）、`Notes`（日历备注）、`Todos`（提醒事项）、`Prefs`（偏好）；`Reload` 为 `All`。处理函数用 `DeskChangedEventArgs.KindsOf(e)` 读取，界面据此只刷新相关视图（勾选提醒事项不会重画桌面文件夹）。
 
@@ -61,30 +63,43 @@ DeskTodo    { id, title, done, due: ""|"yyyy-MM-dd", created, completed }   // �
 | `Reload()` | 从磁盘重新读取 |
 | `SeedStarterGroupsIfNew()` | 全新目录时，从开始菜单生成 4 个初始文件夹 |
 | `GetGroup(id)` / `FindItem(groupId, itemId)` | 查询（前者找不到抛异常，后者返回 null） |
-| `AddGroup(group)` / `CreateGroupWithUniqueTitle(baseTitle)` | 新建文件夹 |
+| `AddGroup(group)` / `CreateGroupWithUniqueTitle(baseTitle)` | 新建文件夹。传入的分组和条目会被复制，新建方法返回的对象也与已保存快照相互独立 |
 | `RenameGroup(id, title)` / `UpdateGroup(id, 旧标题, 旧副标题, 新标题, 新副标题)` | 改名；后者是乐观并发（中途被改过就拒绝） |
-| `DeleteGroup(id)` / `MoveGroup(id, insertIndex)` | 删除（不碰原文件）/ 排序 |
+| `DeleteGroup(id)` / `MoveGroup(id, insertIndex)` | 删除（不碰原文件）/ 排序。插入位置按移动前的顺序计算，-1 表示末尾，顺序不变时跳过保存和通知 |
 | `MigratePinnedPositionsToOrder()` | 旧版的自由坐标 → 按阅读顺序重排并清除坐标（启动时调用一次） |
 | `AddPaths(groupId, paths, index)` / `AddUrl(groupId, url, index)` / `AddItem(groupId, item)` | 添加入口（只记录路径，绝不移动或复制文件） |
 | `UpdateItem(groupId, itemId, 编辑前, 编辑后)` / `RenameItem(...)` / `DeleteItem(...)` | 修改、重命名、删除入口 |
-| `MoveItem(源分类, itemId, 目标分类, insertIndex)` | 排序或跨文件夹移动；insertIndex 是移动**前**目标列表中的插入位置，-1 = 末尾 |
+| `MoveItem(源分类, itemId, 目标分类, insertIndex)` | 排序或跨文件夹移动。insertIndex 是移动**前**目标列表中的插入位置，-1 表示末尾。同一文件夹中顺序不变时保留原快照，不写盘、不备份、不发出 Changed |
 | `ToggleCandidate(groupId, candidate)` | 添加页的勾选：没有同 target 的就加入（新 id），有就移除；返回是否已加入 |
 | `SetNote(dateKey, text)` / `GetNote(dateKey)` | 日历备注（空文本 = 删除；内容没变则不保存） |
 | `AddTodo(title, due)` → `DeskTodo` | 新提醒事项（`due` 为 `""`/null 表示没有日期） |
 | `RenameTodo` / `SetTodoDue` / `DeleteTodo` / `FindTodo` | 修改、改日期、删除、查询（后者找不到返回 null） |
-| `SetTodoDone(id, done)` / `SetTodosDone(字典)` | 完成或恢复；后者把多次勾选合成一次保存（界面在动画结束后批量调用） |
+| `SetTodoDone(id, done)` / `SetTodosDone(字典)` | 单条操作遇到已删除的提醒抛出 `InvalidDataException`。批量操作跳过已删除项，即使字典只有一项。状态全都未变时，两者都跳过保存和通知 |
 | `SetHomePosition(x, y)` / `ToggleShowLabels()` | 偏好 |
 | `Launch(groupId, itemId)` | 通过 Explorer 的 ShellExecute 打开 |
 | `OpenAppOnWorker(item)`（静态） | 在工作线程上启动应用（解析快捷方式或提权确认可能较慢） |
 | `OpenWith(groupId, itemId, EntryAction)` / `HasEditor(EntryAction)` | 在终端、VS Code、Cursor 中打开，或在资源管理器中显示 |
 | `OpenFolder(DataFolder)` | 打开桌面目录或备份目录 |
-| `DiscoverApps()` / `Catalog` | 扫描开始菜单 / 桌面的快捷方式（缓存约 45 秒）/ 添加页使用的应用目录 |
+| `DiscoverApps()` / `Catalog` | 发现结果缓存约 45 秒。`DiscoverApps()` 每次返回独立对象及新 ID。添加页的目录按目标路径识别应用，刷新时丢弃旧查询结果。 |
 | `GetIcon(item)` / `LoadIcon(item)`（静态） | 128px 图标（带缓存，不会返回 null）/ 一张新的、由调用方释放的图标 |
 | `NewId()` / `ValidateTarget()` / `LooksLikeTarget()` / `MaxTodoTitle`（静态） | 新 id、与保存时一致的目标校验、判断文本是否像路径或网址、提醒事项标题长度上限 |
 
 `TodoQueries`（纯函数，“今天”由调用方传入）：`Agenda`（逾期 → 今天 → 未定日期，只含未完成）、`ForDay`（某天的提醒事项，未完成在前）、`DayMarkers`（每天有没有未完成的提醒事项或备注）。
 
 `EntryServices`、`IconProvider`、`DesktopStore` 是后端内部实现，前端不能直接调用（构建会检查）。
+
+月历的 `TodoQueries.MonthData` 与 `DayMarkers` 共用内部查询 `ReadMonth`。数组下标 1 至 31 对应日期，下标 0 留空。`Open` 保存未完成数，`Notes` 保存非空备注，`MarkedDays` 的第 d 位表示 d 日是否有圆点，31 日使用无符号整数的最高位。月历可传入含待保存勾选的完成状态判断。备注数量不超过当月天数时直接遍历，否则只查当月的日期键，每次最多查询 31 个键。
+
+月历查询最多共享 128 个月的格式化日期键。槽位冲突时按完整年月校验和替换，锁只覆盖取键和建键。查询始终读取调用方传入的数据与待保存状态。`DayMarkers` 每次返回独立数组，仅需圆点时跳过每天的精确计数与备注数组。连续同日提醒可以复用日期解析结果，完成状态仍逐条判断。
+
+### 日程卡片的文字恢复
+
+`DeskService` 的内部方法 `ReadReminderDrafts`、`SaveReminderDraft` 和 `DiscardReminderDraft` 供日程卡片调用。新提醒、重命名和备注共用后台队列。待办完成状态、改期与删除不进入文字草稿。
+
+- 首次保存使用当前快照。备注或标题发生变化时，先在存储锁内比较编辑前的文字。预期值不符就拒绝覆盖。目标内容已一致时跳过写盘、备份和变更通知。重复提交新提醒复用同一条 ID，避免生成副本。
+- 失败时将编辑意图单独写到 `UnsavedReminders/<GUID>.json`，用临时文件写完后再改名。文件包含明文原值、目标值、日期、操作类型和标识。成功返回 null，失败返回 `DraftFailure`。若备用文件也无法写入，`MemoryOnly` 为 true，此时关闭进程会丢失未能写出的文字。
+- 读取草稿仅供用户查看。仅在用户点击重试后，存储层才主动比对当前配置文件哈希并加载变化。遇到已加载过的原文件丢失、内容无效或目标文字冲突，保留草稿。已被删除的提醒不会因改名被重新创建。并发改动仍由写入前的哈希比对保护。
+- 重试成功或确认放弃时核对草稿内容再删除对应文件。读取时跳过损坏或命名不符的文件。程序没有自动清理未处理的草稿。
 
 ### 错误约定
 

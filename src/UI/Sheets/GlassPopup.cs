@@ -74,9 +74,8 @@ namespace MacDeskNative {
   Size chromeSize;
   Point chromeOrigin;
   Backdrop glass;
-  TextureBrush glassBrush;
-  Point glassBrushOrigin;
-  Rectangle glassBrushRegion;
+  Bitmap glassPixels;
+  Rectangle glassRegion;
   Point mouseCard = new Point(-999, -999);
 
   protected GlassPopup(AppController app) {
@@ -170,25 +169,25 @@ namespace MacDeskNative {
   }
 
   void ReleaseGlass() {
-   if (glassBrush != null) { glassBrush.Dispose(); glassBrush = null; }
+   if (glassPixels != null) { glassPixels.Dispose(); glassPixels = null; }
    if (glass != null) { glass.Dispose(); glass = null; }
   }
 
-  TextureBrush GlassBrush(Point cardOrigin) {
-   if (glass == null) return null;
-   var region = Rectangle.Intersect(new Rectangle(cardOrigin, cardSize), glass.Area);
-   if (region.Width <= 0 || region.Height <= 0) return null;
-   if (glassBrush == null || !glassBrushRegion.Contains(region)) {
-    if (glassBrush != null) glassBrush.Dispose();
-    glassBrushRegion = region;
-    glassBrush = glass.CreateBrush(region, cardOrigin);
-    glassBrushOrigin = cardOrigin;
-   } else if (glassBrushOrigin != cardOrigin) {
-    glassBrush.ResetTransform();
-    glassBrush.TranslateTransform(glassBrushRegion.X - cardOrigin.X, glassBrushRegion.Y - cardOrigin.Y);
-    glassBrushOrigin = cardOrigin;
+  void FillGlass(Graphics g, GraphicsPath shape, Point origin) {
+   var area = new Rectangle(origin, cardSize);
+   if (glass == null || !glass.Area.IntersectsWith(area)) {
+    Material.Fill(g, shape, null, Tint, Fallback);
+    return;
    }
-   return glassBrush;
+   if (glassPixels == null || !glassRegion.Contains(area)) {
+    var pixels = glass.CopyRegion(area);
+    if (glassPixels != null) glassPixels.Dispose();
+    glassPixels = pixels;
+    glassRegion = area;
+   }
+   Point source = new Point(area.X - glassRegion.X, area.Y - glassRegion.Y);
+   Material.FillAligned(g, new Rectangle(Point.Empty, cardSize), Radius, glassPixels, source);
+   if (Tint.A > 0) using (var brush = new SolidBrush(Tint)) g.FillPath(brush, shape);
   }
 
   // ---- Showing and dismissing ------------------------------------------------------------
@@ -242,7 +241,9 @@ namespace MacDeskNative {
 
   /// Hides at once without animating (app exit, tests).
   public void DismissNow() {
-   if (IsDisposed || !Visible) return;
+   if (IsDisposed) return;
+   if (!closing) OnDismissing();
+   if (!Visible) return;
    closing = true;
    FinishClose();
   }
@@ -337,18 +338,25 @@ namespace MacDeskNative {
      Ui.PrepareQuality(g);
      g.TranslateTransform(ShadowPad, ShadowPad);
      var r = new RectangleF(0, 0, cardSize.Width, cardSize.Height);
+     int corner = (int)Math.Ceiling(Ui.SquircleCorner(r, Radius)) + 1;
+     // The glass interior is cleared immediately after the shadow. Skip all four
+     // blends inside it, keeping a margin around the antialiased boundary.
+     var inside = Rectangle.Inflate(new Rectangle(Point.Empty, cardSize), -1, -corner);
      for (int i = 0; i < 4; i++) {
       float spread = 3f + i * 4f;
       var s = new RectangleF(r.X - spread * 0.5f, r.Y + 4f + i, r.Width + spread, r.Height + spread * 0.5f);
       using (var path = Ui.Squircle(s, Radius + spread * 0.5f))
-      using (var b = new SolidBrush(Color.FromArgb(18 - i * 4, 0, 0, 0))) g.FillPath(b, path);
+      using (var b = new SolidBrush(Color.FromArgb(18 - i * 4, 0, 0, 0))) {
+       if (inside.Height > 0 && inside.Width > 0) path.AddRectangle(inside);
+       g.FillPath(b, path);
+      }
      }
      using (var shape = Ui.Squircle(r, Radius)) {
       var mode = g.CompositingMode;
       g.CompositingMode = CompositingMode.SourceCopy;
       using (var clear = new SolidBrush(Color.FromArgb(0, 0, 0, 0))) g.FillPath(clear, shape);
       g.CompositingMode = mode;
-      Material.Fill(g, shape, GlassBrush(cardOrigin), Tint, Fallback);
+      FillGlass(g, shape, cardOrigin);
      }
     }
     chromeSize = cardSize;
@@ -387,6 +395,12 @@ namespace MacDeskNative {
 
   /// Sizes the card without showing the window.
   internal void SizeCardForTest(Size size) { cardSize = size; contentDirty = true; }
+
+  internal void UseBackdropForTest(Bitmap sample) {
+   ReleaseGlass();
+   chromeSize = Size.Empty;
+   glass = Backdrop.FromImage(sample, new Rectangle(Left + ShadowPad, Top + ShadowPad, sample.Width, sample.Height));
+  }
 
   /// Renders one frame at open progress p into the (hidden) layered window; returns ms.
   internal double FrameMsForTest(double p, bool contentChanged) {

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Windows.Forms;
@@ -8,7 +9,7 @@ using MacDesk.Core;
 namespace MacDeskNative {
  // The left column is widgets only (iOS style). Folders live on DesktopFolderForm, never here.
  // Frosted-wallpaper glass, rendered into a persistent layered surface, animated with springs.
- public class HomeForm : Form {
+ public partial class HomeForm : Form {
   readonly AppController app;
   readonly Timer timer = new Timer();
   readonly LayeredSurface surface = new LayeredSurface();
@@ -25,13 +26,15 @@ namespace MacDeskNative {
   const float CardRadius = 26f;
   const int GridLeft = 22, GridTop = 306, CellW = 44, CellH = 34;
 
-  readonly DesktopGlassBrush wallpaperGlass = new DesktopGlassBrush(0.30f, Material.WidgetTint);
+  Bitmap wallpaperPixels;
+  const int MaxWidgetHeight = GridTop + 6 * CellH + CalendarBottomPadding + NoteHeight + TodoGap + TodoWidget.CardHeight + 12;
 
   bool rendering, draggingCard, frameRequested;
   Point mouseClient = new Point(-999, -999);
   Point dragDownScreen, dragOrigLoc, dragTargetLocation;
   enum CalendarTarget { None, PreviousMonth, NextMonth, Today, Day, Widget }
-  int monthOffset, hoveredDay = -1;
+  int monthOffset, hoveredDay = -1, monthWheelDelta, paintedShift;
+  DateTime pressedDate;
   CalendarTarget pressedTarget;
   readonly Spring monthHover = new Spring(0, 0.2, 1.0);
   readonly Spring monthSlide = new Spring(0, 0.34, 0.86);
@@ -42,8 +45,7 @@ namespace MacDeskNative {
   Rectangle MonthCard, GridRegion, FooterRegion, TodoCard;
   DateTime calendarMonth;
   DesktopData calendarData;
-  readonly string[] monthNotes = new string[32];
-  readonly int[] monthTodos = new int[32];
+  TodoQueries.MonthData calendarSummary;
   readonly TodoWidget todos;
   const int TodoGap = 14;
   bool gridDirty = true;
@@ -91,7 +93,11 @@ namespace MacDeskNative {
    timer.Interval = 1000;
    timer.Tick += delegate {
     EnsureZOrder();
-    if (todos.DayChanged) { todos.Refresh(false); gridDirty = true; }
+    if (todos.DayChanged) {
+     todos.Refresh(false);
+     gridDirty = true;
+     if (app.CurrentDaySheet != null) app.CurrentDaySheet.RefreshData();
+    }
     if (DateTime.UtcNow.Ticks / TimeSpan.TicksPerMinute != renderedMinute) Render();
     else Wallpaper.RefreshIfNeeded();
    };
@@ -179,13 +185,17 @@ namespace MacDeskNative {
 
   internal void RefreshReminderPreview() {
    if (IsDisposed || Disposing) return;
+   calendarData = null; // A pending tick can change counts before the stored snapshot changes.
    todos.Refresh(IsHandleCreated && Visible);
    Wake();
   }
 
   void ChangeMonth(int delta) {
    if (delta == 0) return;
-   monthOffset += delta;
+   int next = ClampOffset(Reminders.Today(), (long)monthOffset + delta);
+   if (next == monthOffset) return;
+   monthOffset = next;
+   if (pressedTarget == CalendarTarget.Day) pressedTarget = CalendarTarget.None;
    // Slide the new month in from the side it came from.
    monthSlide.Value = delta > 0 ? 1 : -1;
    monthSlide.Velocity = 0;
@@ -201,60 +211,6 @@ namespace MacDeskNative {
    if (!IsDisposed && IsHandleCreated) pump.Start();
   }
 
-  // Offscreen benchmark: hover across calendar days, flip months, then drag the widgets.
-  internal Bench.Stat[] Bench() {
-   IntPtr h = Handle;
-   string dir = Environment.GetEnvironmentVariable("MACDESK_BENCH_FRAMES");
-   Render();
-   if (dir != null) surface.SaveSnapshot(System.IO.Path.Combine(dir, "home.png"));
-   mouseClient = new Point(MonthCard.X + 60, MonthCard.Y + 120);
-   int k = 0;
-   var hover = MacDeskNative.Bench.Time("calendar day hover", 20 * 12, delegate {
-    hoveredDay = 1 + (k++ / 12);
-    Tick(1 / 240.0);
-   });
-   hoveredDay = -1;
-   k = 0;
-   var flip = MacDeskNative.Bench.Time("calendar month slide", 6 * 60, delegate {
-    if (k++ % 60 == 0) ChangeMonth(1);
-    Tick(1 / 240.0);
-   });
-   todos.Refresh(false);
-   k = 0;
-   var widget = MacDeskNative.Bench.Time("reminders widget hover", 240, delegate {
-    RectangleF r = todos.RowRect((k++ / 12) % Math.Max(1, todos.VisibleRows));
-    var at = Point.Round(new PointF(r.X + 150, r.Y + r.Height / 2));
-    frameRequested |= todos.MouseMove(at);
-    mouseClient = at;
-    Tick(1 / 240.0);
-   });
-   todos.MouseLeave();
-   if (dir != null) { Render(); surface.SaveSnapshot(System.IO.Path.Combine(dir, "home-widgets.png")); }
-   var drag = BenchDrag();
-   pump.Stop();
-   return new[] { hover, flip, widget, drag };
-  }
-
-  private Bench.Stat BenchDrag() {
-   Point original = Location;
-   dragOrigLoc = dragTargetLocation = original;
-   dragDownScreen = PointToScreen(new Point(12, 22));
-   draggingCard = true;
-   try {
-    int sample = 0;
-    return MacDeskNative.Bench.Time("clock and calendar drag", 240, delegate {
-     for (int i = 0; i < 4; i++) {
-      int index = sample++;
-      Point client = PointToClient(new Point(dragDownScreen.X + index % 340, dragDownScreen.Y + (index % 128) / 2));
-      OnMouseMove(new MouseEventArgs(MouseButtons.Left, 0, client.X, client.Y, 0));
-     }
-     Tick(1 / 240.0);
-    });
-   } finally {
-    Location = original;
-    draggingCard = false;
-   }
-  }
 
   bool Tick(double dt) {
    if (draggingCard) {
@@ -284,7 +240,10 @@ namespace MacDeskNative {
   // --- Render caches -----------------------------------------------------------------------
   // Everything that does not change between animation frames is rendered once into a layer;
   // a hover / month-slide frame only copies layers and draws the one moving element.
-  Bitmap cardsCache, clockCache, headerCache, gridCache, footerCache;
+  // Four to six weeks, with or without a footer. Only keep layers at this screen origin.
+  readonly Dictionary<Size, Bitmap> cardLayers = new Dictionary<Size, Bitmap>();
+  readonly Bitmap[] dateLabels = new Bitmap[3 * 32];
+  Bitmap clockPlate, clockCache, headerCache, gridCache, footerCache, todayLabel;
   string footerKey;
   Point cardsOrigin;
   Backdrop cardsSource;
@@ -304,7 +263,7 @@ namespace MacDeskNative {
   }
   static void Replace(ref Bitmap cache, Bitmap next) { if (cache != null) cache.Dispose(); cache = next; }
 
-  void DrawCard(Graphics g, Rectangle bounds, TextureBrush glass) {
+  void DrawCard(Graphics g, Rectangle bounds, Bitmap glass) {
    var r = new RectangleF(bounds.X, bounds.Y, bounds.Width, bounds.Height);
    for (int i = 0; i < 3; i++) {
     float spread = 2f + i * 3f;
@@ -312,13 +271,13 @@ namespace MacDeskNative {
     using (var path = Ui.Squircle(s, CardRadius + spread * 0.5f))
     using (var b = new SolidBrush(Color.FromArgb(14 - i * 3, 0, 0, 0))) g.FillPath(b, path);
    }
-   using (var shape = Ui.Squircle(r, CardRadius)) Material.Fill(g, shape, glass, Color.Transparent, Material.WidgetTint);
+   if (glass != null) Material.FillAligned(g, bounds, CardRadius, glass, bounds.Location);
+   else using (var shape = Ui.Squircle(r, CardRadius)) Material.Fill(g, shape, null, Color.Transparent, Material.WidgetTint);
    Material.Rim(g, r, CardRadius, 0.7f);
   }
 
   static readonly string[] WeekLetters = { "日", "一", "二", "三", "四", "五", "六" };
-  void DrawStaticCards(Graphics g, TextureBrush glass) {
-   DrawCard(g, ClockCard, glass);
+  void DrawCalendarCards(Graphics g, Bitmap glass) {
    DrawCard(g, MonthCard, glass);
    DrawCard(g, TodoCard, glass);
    using (var f = Ui.Centered(false))
@@ -327,26 +286,49 @@ namespace MacDeskNative {
       TextStyle.Draw(g, WeekLetters[c], Ui.Cjk, FontStyle.Bold, 12f, b.Color, new RectangleF(GridLeft + c * CellW, 280, CellW, 22), f, 0f);
   }
 
+  void ClearCardLayers() {
+   foreach (var layer in cardLayers.Values) layer.Dispose();
+   cardLayers.Clear();
+  }
+
   void DrawCards(Graphics g) {
    // While carried, let the compositor show the desktop through a reusable alpha layer.
    // Rebuild the aligned frost once after landing, outside the pointer-move path.
    Backdrop bd = draggingCard ? null : Wallpaper.Current;
    Point origin = draggingCard ? Point.Empty : PointToScreen(Point.Empty);
-   if (cardsCache == null || cardsCache.Size != Size || cardsOrigin != origin || cardsSource != bd || cardsWhileDragging != draggingCard) {
-    if (cardsCache == null || cardsCache.Size != Size)
-     Replace(ref cardsCache, new Bitmap(Width, Height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb));
-    using (var cg = Graphics.FromImage(cardsCache)) {
-     cg.Clear(Color.Transparent);
-     Ui.PrepareQuality(cg);
-     DrawStaticCards(cg, draggingCard ? null : wallpaperGlass.At(bd, origin));
-    }
+   DrawCardsAt(g, bd, origin);
+  }
+
+  void DrawCardsAt(Graphics g, Backdrop bd, Point origin) {
+   if (cardsOrigin != origin || cardsSource != bd || cardsWhileDragging != draggingCard) {
+    var area = new Rectangle(origin, new Size(WidgetWidth, MaxWidgetHeight));
+    Replace(ref wallpaperPixels, bd == null ? null : bd.CopyWidgetRegion(area));
+    Replace(ref clockPlate, null);
+    ClearCardLayers();
     cardsOrigin = origin;
     cardsSource = bd;
     cardsWhileDragging = draggingCard;
    }
+   // Only the calendar and reminders move when the number of weeks changes.
+   if (clockPlate == null) {
+    Graphics cg;
+    clockPlate = Layer(new Rectangle(0, 0, WidgetWidth, MonthTop), out cg);
+    using (cg) DrawCard(cg, ClockCard, wallpaperPixels);
+   }
+   Bitmap cardsCache;
+   if (!cardLayers.TryGetValue(Size, out cardsCache)) {
+    if (cardLayers.Count >= 6) ClearCardLayers();
+    Graphics cg;
+    cardsCache = Layer(new Rectangle(0, MonthTop, Width, Height - MonthTop), out cg);
+    try {
+     using (cg) DrawCalendarCards(cg, wallpaperPixels);
+     cardLayers.Add(Size, cardsCache);
+    } catch { cardsCache.Dispose(); throw; }
+   }
    var mode = g.CompositingMode;
    g.CompositingMode = CompositingMode.SourceCopy;
-   Ui.Blit(g, cardsCache, 0, 0);
+   Ui.Blit(g, clockPlate, 0, 0);
+   Ui.Blit(g, cardsCache, 0, MonthTop);
    g.CompositingMode = mode;
   }
 
@@ -357,7 +339,13 @@ namespace MacDeskNative {
     DateTime utc = DateTime.UtcNow, now = BeijingFromUtc(utc);
     long minute = utc.Ticks / TimeSpan.TicksPerMinute;
     DateTime month = DisplayedMonth(now);
+    bool changedMonth = month != calendarMonth;
     UpdateCalendarLayout(month);
+    int shift = (int)Math.Round(monthSlide.F * 60f);
+    if (shift != paintedShift || changedMonth) {
+     paintedShift = shift;
+     TargetAt(mouseClient, out hoveredDay);
+    }
     var g = surface.Begin(Size);
     Ui.PrepareQuality(g);
     DrawCards(g);
@@ -392,7 +380,14 @@ namespace MacDeskNative {
    return new RectangleF(r.X + (r.Width - w) / 2f, r.Y + (r.Height - h) / 2f, w, h);
   }
 
-  DateTime DisplayedMonth(DateTime today) { return new DateTime(today.Year, today.Month, 1).AddMonths(monthOffset); }
+  static int ClampOffset(DateTime today, long offset) {
+   int index = (today.Year - 1) * 12 + today.Month - 1;
+   return (int)Math.Max(-index, Math.Min(9999 * 12 - 1 - index, offset));
+  }
+  DateTime DisplayedMonth(DateTime today) {
+   monthOffset = ClampOffset(today, monthOffset);
+   return new DateTime(today.Year, today.Month, 1).AddMonths(monthOffset);
+  }
 
   static int CalendarRows(DateTime month) {
    return ((int)month.DayOfWeek + DateTime.DaysInMonth(month.Year, month.Month) + 6) / 7;
@@ -404,33 +399,15 @@ namespace MacDeskNative {
   }
 
   private void UpdateCalendarLayout(DateTime month) {
-   if (month == calendarMonth && app.Data == calendarData) return;
-   gridDirty |= month != calendarMonth;
+   var data = app.Data;
+   if (month == calendarMonth && data == calendarData) return;
+   var summary = new TodoQueries.MonthData(data, month.Year, month.Month,
+    app.HasPendingTicks ? new Predicate<DeskTodo>(app.IsTodoDone) : null);
+   gridDirty |= month != calendarMonth || calendarSummary == null || calendarSummary.MarkedDays != summary.MarkedDays;
    calendarMonth = month;
-   calendarData = app.Data;
-   bool hasNotes = false;
-   int days = DateTime.DaysInMonth(month.Year, month.Month);
-   bool lookupNotes = calendarData.notes != null && calendarData.notes.Count > 0;
-   var counts = new int[32];
-   if (calendarData.todos != null) {
-    string prefix = month.ToString("yyyy-MM-", System.Globalization.CultureInfo.InvariantCulture);
-    foreach (var t in calendarData.todos) {
-     int d;
-     if (!t.done && t.due != null && t.due.Length == 10 && t.due.StartsWith(prefix, StringComparison.Ordinal) && int.TryParse(t.due.Substring(8), out d) && d >= 1 && d <= 31) counts[d]++;
-    }
-   }
-   for (int day = 1; day <= days; day++) {
-    string note = null;
-    if (lookupNotes) calendarData.notes.TryGetValue(month.AddDays(day - 1).ToString("yyyy-MM-dd"), out note);
-    if (String.IsNullOrEmpty(note)) note = null;
-    bool marked = note != null || counts[day] > 0;
-    gridDirty |= (monthNotes[day] != null || monthTodos[day] > 0) != marked;
-    monthNotes[day] = note;
-    monthTodos[day] = counts[day];
-    hasNotes |= marked;
-   }
-   Array.Clear(monthNotes, days + 1, monthNotes.Length - days - 1);
-   Array.Clear(monthTodos, days + 1, monthTodos.Length - days - 1);
+   calendarData = data;
+   calendarSummary = summary;
+   bool hasNotes = summary.MarkedDays != 0;
    int gridHeight = CalendarRows(month) * CellH;
    MonthCard = CalendarCardBounds(month, hasNotes);
    GridRegion = new Rectangle(GridLeft - 4, GridTop - 4, CellW * 7 + 8, gridHeight + 6);
@@ -476,6 +453,19 @@ namespace MacDeskNative {
    return new RectangleF(GridLeft + (cell % 7) * CellW + (CellW - 30) / 2f, GridTop + (cell / 7) * CellH + 1, 30, 30);
   }
 
+  Bitmap DateLabel(int day, bool today, bool weekend) {
+   int key = day + (today ? 64 : weekend ? 32 : 0);
+   if (dateLabels[key] != null) return dateLabels[key];
+   Graphics cg;
+   var r = new Rectangle(0, 0, 38, 30);
+   var label = Layer(r, out cg);
+   using (cg) using (var f = Ui.Centered(false)) {
+    Color ink = today ? Color.White : weekend ? Ui.SecondaryLabel : Ui.Label;
+    TextStyle.Draw(cg, day.ToString(), today ? Ui.TextSemibold : Ui.TextRegular, FontStyle.Regular, 15.5f, ink, r, f, today ? 0f : 0.35f);
+   }
+   return dateLabels[key] = label;
+  }
+
   void DrawCalendar(Graphics g, DateTime today, DateTime month) {
    float slide = monthSlide.F;
    float hover = monthHover.F;
@@ -505,7 +495,13 @@ namespace MacDeskNative {
      bool over = TodayButton.Contains(mouseClient);
      using (var path = Ui.Squircle(TodayButton, TodayButton.Height / 2f))
      using (var b = new SolidBrush(over ? Theme.ControlFillHover : Theme.ControlFill)) g.FillPath(b, path);
-     using (var f = Ui.Centered(false)) TextStyle.Draw(g, "今天", Ui.Cjk, FontStyle.Bold, 12.5f, Ui.Red, TodayButton, f, 0f);
+     if (todayLabel == null) {
+      Graphics cg;
+      todayLabel = Layer(TodayButton, out cg);
+      using (cg) using (var f = Ui.Centered(false))
+       TextStyle.Draw(cg, "今天", Ui.Cjk, FontStyle.Bold, 12.5f, Ui.Red, TodayButton, f, 0f);
+     }
+     Ui.Blit(g, todayLabel, TodayButton.X, TodayButton.Y);
     }
    }
 
@@ -514,15 +510,15 @@ namespace MacDeskNative {
    if (gridCache == null || gridDirty || gridToday != today) {
     Graphics cg;
     Replace(ref gridCache, Layer(GridRegion, out cg));
-    using (cg) using (var f = Ui.Centered(false)) {
+    using (cg) {
      for (int d = 1; d <= days; d++) {
       int col = ((int)month.DayOfWeek + d - 1) % 7;
       RectangleF circle = DayCircle(month, d);
       bool isToday = month.Year == today.Year && month.Month == today.Month && d == today.Day;
       if (isToday) using (var b = new SolidBrush(Ui.Red)) cg.FillEllipse(b, circle);
-      Color ink = isToday ? Color.White : (col == 0 || col == 6 ? Ui.SecondaryLabel : Ui.Label);
-      TextStyle.Draw(cg, d.ToString(), isToday ? Ui.TextSemibold : Ui.TextRegular, FontStyle.Regular, 15.5f, ink, new RectangleF(circle.X - 4, circle.Y, circle.Width + 8, circle.Height), f, isToday ? 0f : 0.35f);
-      if (monthNotes[d] != null || monthTodos[d] > 0)
+      Bitmap label = DateLabel(d, isToday, col == 0 || col == 6);
+      Ui.Blit(cg, label, (int)circle.X - 4, (int)circle.Y);
+      if ((calendarSummary.MarkedDays & (1u << d)) != 0)
        using (var b = new SolidBrush(isToday ? Ui.Red : Ui.Orange)) cg.FillEllipse(b, circle.X + 15 - 2.5f, circle.Y + CellH - 5.5f, 5, 5);
      }
     }
@@ -532,7 +528,7 @@ namespace MacDeskNative {
 
    var oldClip = g.Clip;
    g.SetClip(new RectangleF(MonthCard.X + 6, GridRegion.Y, MonthCard.Width - 12, GridRegion.Height));
-   int dx = (int)Math.Round(slide * 60f);
+   int dx = paintedShift;
    bool hoveredIsToday = month.Year == today.Year && month.Month == today.Month && hoveredDay == today.Day;
    if (hoveredDay > 0 && hoveredDay <= days && !hoveredIsToday) {
     // The one live element: the hover disc grows under the number (drawn before the grid).
@@ -561,8 +557,8 @@ namespace MacDeskNative {
 
   // "2 项待办 · 下午三点评审", or null when the day has neither.
   string DaySummary(int day) {
-   string note = monthNotes[day];
-   int count = monthTodos[day];
+   string note = calendarSummary.Notes[day];
+   int count = calendarSummary.Open[day];
    if (count == 0) return note;
    string todo = count + " 项待办";
    return note == null ? todo : todo + " · " + note;
@@ -587,8 +583,9 @@ namespace MacDeskNative {
    day = -1;
    if (TodoCard.Contains(pt)) return todos.IsInteractive(pt) ? CalendarTarget.Widget : CalendarTarget.None;
    if (!MonthCard.Contains(pt)) return CalendarTarget.None;
-   DateTime month = DisplayedMonth(BeijingFromUtc(DateTime.UtcNow).Date);
-   day = HitCalendarDay(pt, month);
+   // Use the last rendered month and transform, even if another wheel event is queued.
+   if (pt.X >= MonthCard.Left + 6 && pt.X < MonthCard.Right - 6)
+    day = HitCalendarDay(new Point(pt.X - paintedShift, pt.Y), calendarMonth);
    bool navVisible = monthHover.Value > 0.3 || monthOffset != 0;
    if (navVisible && PrevMonth.Contains(pt)) return CalendarTarget.PreviousMonth;
    if (navVisible && NextMonth.Contains(pt)) return CalendarTarget.NextMonth;
@@ -601,6 +598,7 @@ namespace MacDeskNative {
    if (e.Button != MouseButtons.Left) return;
    int day;
    pressedTarget = TargetAt(e.Location, out day);
+   if (pressedTarget == CalendarTarget.Day) pressedDate = calendarMonth.AddDays(day - 1);
    if (pressedTarget == CalendarTarget.Widget) todos.MouseDown(e.Location);
    if (pressedTarget == CalendarTarget.None && HitsCard(e.Location)) {
     draggingCard = true;
@@ -664,6 +662,7 @@ namespace MacDeskNative {
    if (draggingCard) return;
    mouseClient = new Point(-999, -999);
    hoveredDay = -1;
+   monthWheelDelta = 0;
    pressedTarget = CalendarTarget.None;
    todos.MouseLeave();
    Cursor = Cursors.Default;
@@ -672,37 +671,43 @@ namespace MacDeskNative {
 
   protected override void OnMouseWheel(MouseEventArgs e) {
    base.OnMouseWheel(e);
-   if (MonthCard.Contains(e.Location)) ChangeMonth(e.Delta > 0 ? -1 : 1);
+   if (!MonthCard.Contains(e.Location)) { monthWheelDelta = 0; return; }
+   int unit = SystemInformation.MouseWheelScrollDelta;
+   monthWheelDelta += e.Delta;
+   int steps = monthWheelDelta / unit;
+   monthWheelDelta %= unit;
+   ChangeMonth(-steps);
   }
 
   protected override void OnMouseUp(MouseEventArgs e) {
    base.OnMouseUp(e);
+   if (e.Button != MouseButtons.Left) return;
    CalendarTarget pressed = pressedTarget;
    pressedTarget = CalendarTarget.None;
-   if (draggingCard && e.Button == MouseButtons.Left) {
+   if (draggingCard) {
     Point release = PointToScreen(e.Location);
     UpdateDragTarget(release);
     FinishDrag(release);
     return;
    }
    Wake();
-   if (e.Button != MouseButtons.Left) return;
+   if (pressed == CalendarTarget.Widget) {
+    Action open = todos.MouseUp(e.Location, RectangleToScreen);
+    if (open != null) BeginInvoke((Action)delegate { if (!IsDisposed) open(); });
+    return;
+   }
    int day;
    CalendarTarget target = TargetAt(e.Location, out day);
    if (target != pressed) return;
    if (target == CalendarTarget.PreviousMonth) { ChangeMonth(-1); return; }
    if (target == CalendarTarget.NextMonth) { ChangeMonth(1); return; }
    if (target == CalendarTarget.Today) { ChangeMonth(-monthOffset); return; }
-   if (target == CalendarTarget.Widget) {
-    Point at = e.Location;
-    BeginInvoke((Action)delegate { if (!IsDisposed && todos.Click(at, r => RectangleToScreen(r))) Wake(); });
-    return;
-   }
    if (target == CalendarTarget.Day) {
-    DateTime month = DisplayedMonth(BeijingFromUtc(DateTime.UtcNow).Date);
-    string dateKey = Reminders.Key(new DateTime(month.Year, month.Month, day));
+    if (calendarMonth.AddDays(day - 1) != pressedDate) return;
+    string dateKey = Reminders.Key(pressedDate);
     Rectangle beside = RectangleToScreen(MonthCard);
-    RectangleF circle = DayCircle(month, day);
+    RectangleF circle = DayCircle(calendarMonth, day);
+    circle.Offset(paintedShift, 0);
     Point corner = PointToScreen(Point.Round(circle.Location));
     var dayScreen = new RectangleF(corner.X, corner.Y, circle.Width, circle.Height);
     BeginInvoke((Action)delegate { if (!IsDisposed) app.ShowDay(dateKey, beside, dayScreen); });
@@ -717,11 +722,13 @@ namespace MacDeskNative {
     pump.Dispose();
     timer.Dispose();
     surface.Dispose();
-    wallpaperGlass.Dispose();
+    if (wallpaperPixels != null) wallpaperPixels.Dispose();
     chevronFont.Dispose();
     todos.Dispose();
     blitAttributes.Dispose();
-    foreach (var c in new[] { cardsCache, clockCache, headerCache, gridCache, footerCache }) if (c != null) c.Dispose();
+    ClearCardLayers();
+    foreach (var label in dateLabels) if (label != null) label.Dispose();
+    foreach (var c in new[] { clockPlate, clockCache, headerCache, gridCache, footerCache, todayLabel }) if (c != null) c.Dispose();
     if (ContextMenuStrip != null) ContextMenuStrip.Dispose();
    }
    base.Dispose(disposing);

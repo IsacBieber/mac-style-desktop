@@ -157,8 +157,15 @@ namespace MacDeskNative {
    CheckBackdropSampling();
    CheckFolderGlass();
    CheckCompactCalendar();
+   HomeForm.CheckCalendarInput(Path.Combine(root, "calendar-input"));
+   HomeForm.CheckWidgetInput(Path.Combine(root, "widget-input"));
    CheckDesktopGrid();
    CheckTextField();
+   CheckIconRequests(root);
+   CheckBitmapCache();
+   DaySheet.CheckRowReuse(Path.Combine(root, "day-rows"));
+   DaySheet.CheckReflow(Path.Combine(root, "day-reflow"));
+   DaySheet.CheckAgendaOrder(Path.Combine(root, "agenda-order"));
    // Frontend: springs, controller wiring, folder transition.
    var spring=new Spring(0,0.3,0.8);spring.Target=1;for(int i=0;i<240;i++)spring.Step(1/240.0);var spring60=new Spring(0,0.3,0.8);spring60.Target=1;for(int i=0;i<60;i++)spring60.Step(1/60.0);
    Check(spring.Settled&&spring60.Settled&&Math.Abs(spring.Value-1)<0.001,"interactive springs settle the same at 60 and 240 Hz");
@@ -205,12 +212,148 @@ namespace MacDeskNative {
       Check(category.Text == gridFixture.title &&
        category.DropDownItems.Count == 9, "tray groups non-app shortcuts and leaves out apps");
      }
+    using (var layer = new FolderLayer(app, gridFixture.id)) {
+     string problem = layer.CheckPickerWindow();
+     Check(problem == null, "picker window: " + problem);
+    }
     CheckReminderUi(app);
     app.Quit();
    }
+   CheckLongDay(Path.Combine(root, "long-day"));
+   DaySheet.CheckQueuedTicks(Path.Combine(root, "queued-ticks"));
+   DaySheet.CheckQueuedEditing(Path.Combine(root, "queued-edits"));
+   DaySheet.CheckPendingAdds(Path.Combine(root, "queued-adds"));
+   DaySheet.CheckDraftRecovery(Path.Combine(root, "draft-recovery"));
+   DaySheet.CheckUnwritableDrafts(Path.Combine(root, "draft-unwritable"));
+   FolderLayer.CheckDragBehavior(Path.Combine(root, "drag"));
    File.WriteAllText(Path.Combine(root,"PASS.txt"),"Backend (CoreTests) and frontend self-tests passed.");
   }
+
+  static void CheckLongDay(string root) {
+   const string day = "2028-02-29";
+   using (var app = new AppController(root, false, false, queueReminderWrites: true))
+   using (var sheet = new DaySheet(app)) {
+    for (int i = 0; i < 20; i++) app.AddTodo("事项 " + i, day);
+    sheet.PrepareForTest(DaySheet.SheetMode.Day, day, new Rectangle(0, 0, 960, 540));
+    Check(sheet.RowAtForTest(63) == -1 && sheet.RowAtForTest(64) == 0 && sheet.RowAtForTest(104) == 1,
+     "day card hit testing respects the header and exact row edges");
+    sheet.BeginNewForTest();
+    for (int i = 0; i < 120; i++) sheet.StepForTest(1 / 60.0);
+    Check(sheet.RowAtForTest(274) == 20, "scroll to the add row");
+    app.AddTodo("新增", day);
+    sheet.RefreshForTest();
+    for (int i = 0; i < 120; i++) sheet.StepForTest(1 / 60.0);
+    Check(sheet.RowAtForTest(274) == 21 && !sheet.StepForTest(1 / 60.0), "new reminder keeps the input visible after reflow");
+    sheet.HandleChar('撤');
+    sheet.HandleKey(Keys.Escape);
+    sheet.HandleChar('留');
+    app.RegisterPopup(sheet);
+    string first = app.Data.todos[0].id;
+    app.ToggleTodoSoon(first, true);
+    Check(app.HasPendingTicks && !app.Service.FindTodo(first).done, "tick is pending before exit");
+    app.QueueReminderWork(s => s.RenameTodo(first, "队列中的修改"));
+    app.Quit();
+   }
+   var saved = new DeskService(root).Data.todos;
+   Check(saved.Count == 22 && saved[21].due == day && saved[21].title == "留", "exit commits only the active edit once");
+   Check(saved[0].done && saved[0].title == "队列中的修改", "exit waits for queued edits and flushes pending ticks");
+  }
   // The shared in-place text field (rename, day card): caret editing without a focused control.
+  static bool Released(Bitmap image) {
+   try { return image.Width == 0; } catch (ArgumentException) { return true; }
+  }
+
+  static void CheckBitmapCache() {
+   var cache = new BitmapCache<int>(2);
+   var first = new Bitmap(1, 1);
+   var second = new Bitmap(2, 1);
+   var replacement = new Bitmap(3, 1);
+   try {
+    cache.Add(1, first);
+    cache.Add(2, second);
+    Check(cache.Get(1) == first, "reading a bitmap keeps it recent");
+    cache.Add(3, null);
+    Bitmap image;
+    Check(Released(second) && !cache.TryGet(2, out image) && cache.TryGet(3, out image) && image == null,
+     "eviction releases the oldest image and remembers a missing icon");
+    cache.Add(1, replacement);
+    cache.Add(1, replacement);
+    Check(Released(first) && cache.Get(1).Width == 3, "replacing a bitmap releases only its previous pixels");
+   } finally { cache.Clear(); }
+   Check(Released(replacement) && cache.Get(1) == null, "clearing the cache releases remaining pixels");
+
+   using (var sprites = new TextSprites()) {
+    Func<string, Color, int, Bitmap> label = (text, color, width) =>
+     sprites.Get(text, Ui.Cjk, FontStyle.Regular, 12.5f, color, 0.15f, width);
+    var hot = label("长期保留", Color.White, 120);
+    Check(hot != label("长期保留", Color.Gray, 120) && hot != label("长期保留", Color.White, 60),
+     "sprite key includes color and clipping width");
+    for (int i = 0; i < 300; i++) {
+     label("新行" + i, Color.White, 120);
+     Check(hot == label("长期保留", Color.White, 120), "visible text stays cached as new rows scroll in");
+    }
+    sprites.Clear();
+    Check(Released(hot) && label("长期保留", Color.White, 120).Width > 0, "reopen a cleared sprite cache");
+   }
+  }
+
+  static void CheckIconRequests(string root) {
+   var left = new DeskItem { type = "app", target = "path|name", icon = "icon" };
+   var right = new DeskItem { type = "app", target = "path", icon = "name|icon" };
+   Check(!new IconKey(left).Equals(new IconKey(right)), "icon key keeps target and icon fields separate");
+   var requests = new IconLoader.Requests();
+   var preview = new DeskItem { type = "app", target = "preview" };
+   var shared = new DeskItem { type = "app", target = "shared" };
+   var current = new DeskItem { type = "app", target = "current" };
+   var loading = new DeskItem { type = "app", target = "loading" };
+   requests.Request(preview, new IconKey(preview), false, false);
+   requests.Request(shared, new IconKey(shared), false, false);
+   for (int i = 0; i < 100; i++) {
+    requests.ResetPanel();
+    var stale = new DeskItem { type = "app", target = "old" + i };
+    requests.Request(stale, new IconKey(stale), true, false);
+    requests.Request(preview, new IconKey(preview), true, false);
+   }
+   requests.ResetPanel();
+   requests.Request(loading, new IconKey(loading), true, true);
+   requests.Request(current, new IconKey(current), true, false);
+   requests.Request(current, new IconKey(current), true, false);
+   requests.Request(shared, new IconKey(shared), true, false);
+   Check(requests.Take() == current && requests.Take() == shared && requests.Take() == preview && requests.Take() == null,
+    "icon queue prioritizes current viewport, keeps desktop previews, skips stale, duplicate and in-flight requests");
+   var ready = new HashSet<IconKey> { new IconKey(loading) };
+   Check(requests.PanelNeeds(ready), "visible in-flight icon completion refreshes the panel");
+   requests.ResetPanel();
+   Check(!requests.PanelNeeds(ready), "hidden panel ignores late icon completions");
+
+   // Exercise the actual worker, WinForms timer and cache using a local test image.
+   string image = Path.Combine(root, "icon.png");
+   using (var sample = new Bitmap(16, 16)) {
+    using (var g = Graphics.FromImage(sample)) g.Clear(Color.SteelBlue);
+    sample.Save(image, System.Drawing.Imaging.ImageFormat.Png);
+   }
+   int batches = 0, received = 0;
+   var items = new List<DeskItem>();
+   using (var loader = new IconLoader(() => true, keys => { batches++; received += keys.Count; })) {
+    for (int i = 0; i < 6; i++) {
+     var item = new DeskItem { type = "app", target = Path.Combine(root, "item" + i + ".exe"), icon = image };
+     items.Add(item);
+     Check(loader.Get(item, true) == null, "cold icon queues a background request");
+    }
+    loader.StartBatch();
+    var wait = Stopwatch.StartNew();
+    while (received < items.Count && wait.ElapsedMilliseconds < 5000) {
+     Application.DoEvents();
+     System.Threading.Thread.Sleep(1);
+    }
+    Check(batches == 2 && received == items.Count, "six icons publish in two batches");
+    foreach (var item in items) {
+     Bitmap icon = loader.Get(item, true);
+     Check(icon != null && icon.GetPixel(icon.Width / 2, icon.Height / 2).ToArgb() == Color.SteelBlue.ToArgb(), "worker publishes the requested icon");
+    }
+   }
+  }
+
   static void CheckTextField() {
    var f = new TextField { MaxLength = 10 };
    f.Reset("abc", true);
@@ -228,6 +371,22 @@ namespace MacDeskNative {
    Check(f.Text == "a b c", "pasted line breaks become spaces");
    f.Insert("0123456789");
    Check(f.Text.Length == 10, "max length");
+   const string rocket = "\U0001F680";
+   f.Reset("123456789", false);
+   f.Insert(rocket);
+   Check(f.Text == "123456789", "paste cannot split a surrogate pair at the length limit");
+   f.HandleChar(rocket[0]); f.HandleChar(rocket[1]);
+   Check(f.Text == "123456789", "typing cannot split a surrogate pair at the length limit");
+   f.Reset("选中", true);
+   f.Insert("");
+   Check(f.Text == "选中" && f.AllSelected, "empty paste preserves a selection");
+   f.HandleChar(rocket[0]);
+   Check(f.Text == "选中" && f.AllSelected, "partial WM_CHAR does not overwrite selection");
+   f.HandleChar(rocket[1]);
+   Check(f.Text == rocket && f.Caret == 2, "complete WM_CHAR pair replaces selection");
+   f.Insert("字");
+   f.HandleKey(Keys.Left); f.HandleKey(Keys.Back);
+   Check(f.Text == "字" && f.Caret == 0, "backspace removes one complete surrogate pair");
    f.Reset("", false);
    f.HandleChar('\b');
    Check(f.Text == "", "control characters are not inserted");
